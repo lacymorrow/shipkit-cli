@@ -8,12 +8,15 @@ import { execa } from "execa";
 export async function run(
   cmd: string,
   args: string[],
-  opts?: { cwd?: string }
+  opts?: { cwd?: string; stdin?: "ignore" }
 ): Promise<string | null> {
   try {
     const result = await execa(cmd, args, {
       cwd: opts?.cwd,
       reject: false,
+      // "ignore" gives the child an empty stdin, so a tool that stops to ask a
+      // question gets EOF and exits instead of waiting forever.
+      ...(opts?.stdin ? { stdin: opts.stdin } : {}),
     });
     if (result.exitCode !== 0) return null;
     return result.stdout.trim();

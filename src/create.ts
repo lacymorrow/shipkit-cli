@@ -17,6 +17,13 @@ import {
   validateTemplateRepo,
 } from "./utils.js";
 
+/** Project-scoped MCP config. Same shape Claude Code, Cursor and VS Code read. */
+export const MCP_JSON = {
+  mcpServers: {
+    shipkit: { command: "npx", args: ["-y", "create-shipkit-app@latest", "mcp"] },
+  },
+};
+
 export interface CreateOptions {
   yes?: boolean;
   template?: string;
@@ -292,6 +299,14 @@ export async function create(projectName: string | undefined, opts: CreateOption
       ].join("\n")
     );
     p.log.success("Wrote .env.local with APP_SECRET and AUTH_STRATEGY=better-auth");
+  }
+
+  // --- .mcp.json so a coding agent can operate the project from the first prompt ---
+  // Claude Code reads this file from the project root and asks before trusting it.
+  const mcpJson = resolve(targetDir, ".mcp.json");
+  if (!existsSync(mcpJson)) {
+    writeFileSync(mcpJson, `${JSON.stringify(MCP_JSON, null, 2)}\n`);
+    p.log.success("Wrote .mcp.json so your coding agent can run ShipKit tools");
   }
 
   // --- Registry items ---

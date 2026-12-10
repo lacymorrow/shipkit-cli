@@ -23,6 +23,7 @@ shipkit create my-new-site
 | `shipkit add <items...>` | Add ShipKit registry items (`npx shadcn add @shipkit/<item>`), for example `shipkit add payments email`. Adds `--overwrite` automatically for items that replace a Bones stub (payments, storage, payload). `shipkit create my-app --add payments,email` does it right after install. |
 | `shipkit sync` | Pull upstream template changes into your project. Opens a PR branch by default; use `--direct` to merge into the current branch. |
 | `shipkit deploy` | Deploy your ShipKit site to Vercel. |
+| `shipkit mcp` | Run an MCP server over stdio so a coding agent can work on the project. See [Use it from your coding agent](#use-it-from-your-coding-agent). |
 
 All commands support `-y` / `--yes` for non-interactive use (CI, agents):
 
@@ -36,6 +37,27 @@ shipkit sync --yes --direct
 - `-t, --template <owner/repo>`: template repo to scaffold from (defaults to ShipKit Premium, falls back to [shipkit-io/bones](https://github.com/shipkit-io/bones))
 - `-d, --directory <dir>`: target directory
 - `--no-install`: skip dependency installation
+
+## Use it from your coding agent
+
+`shipkit mcp` is an MCP server for the project in the current folder. It works on free Bones projects and on ShipKit. New projects get a `.mcp.json`, so Claude Code finds it on its own and asks once before using it.
+
+To add it to an existing project, run this from the project root:
+
+```bash
+# Claude Code
+claude mcp add shipkit -- npx -y create-shipkit-app@latest mcp
+
+# Codex
+codex mcp add shipkit -- npx -y create-shipkit-app@latest mcp
+```
+
+For Cursor, put the same `mcpServers` block from `.mcp.json` in `.cursor/mcp.json`.
+
+| Tool | What it does |
+|------|--------------|
+| `status` | Read only. Says whether this is a ShipKit or Bones project, its template version against the latest upstream, which providers are configured, and whether `DATABASE_URL` is set. Env vars are reported by name, never by value. |
+| `add` | Installs registry items, the same as `shipkit add`. Returns the files it changed and the names of the env keys it added. If a file already exists it stops and asks the agent to call again with `overwrite: true`. |
 
 ## Requirements
 
