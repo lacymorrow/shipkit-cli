@@ -2,27 +2,71 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { execa } from "execa";
 
+interface Outcome {
+  code: number | null;
+  stdout: string;
+  all: string;
+  timedOut: boolean;
+}
+
+/**
+ * Run a command and always come back. With `timeoutMs`, the command gets its
+ * own process group and the whole group is killed at the deadline: killing
+ * only the command would leave a child of it (a git hook, a pinentry) holding
+ * the output pipe open, and the wait would never end.
+ */
+async function execute(
+  cmd: string,
+  args: string[],
+  opts: { cwd?: string; stdin?: "ignore"; timeoutMs?: number; env?: Record<string, string> }
+): Promise<Outcome> {
+  const failed = (all: string, timedOut = false): Outcome => ({ code: null, stdout: "", all, timedOut });
+  try {
+    const sub = execa(cmd, args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      reject: false,
+      all: true,
+      ...(opts.stdin ? { stdin: opts.stdin } : {}),
+      ...(opts.timeoutMs ? { detached: true } : {}),
+    });
+    const done = sub.then(
+      (r): Outcome => ({ code: r.exitCode ?? null, stdout: r.stdout, all: r.all ?? "", timedOut: false }),
+      (err): Outcome => failed(err instanceof Error ? (err.message.split("\n")[0] ?? "") : "")
+    );
+    if (!opts.timeoutMs) return await done;
+
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<Outcome>((resolve) => {
+      timer = setTimeout(() => {
+        try {
+          if (sub.pid) process.kill(-sub.pid, "SIGKILL");
+        } catch {
+          sub.kill("SIGKILL");
+        }
+        resolve(failed("Timed out.", true));
+      }, opts.timeoutMs);
+    });
+    const outcome = await Promise.race([done, deadline]);
+    clearTimeout(timer);
+    return outcome;
+  } catch (err) {
+    return failed(err instanceof Error ? (err.message.split("\n")[0] ?? "") : "");
+  }
+}
+
 /**
  * Run a shell command safely with args array. Returns stdout or null on failure.
+ * `stdin: "ignore"` gives the child an empty stdin, so a tool that stops to ask
+ * a question gets EOF and exits instead of waiting forever.
  */
 export async function run(
   cmd: string,
   args: string[],
-  opts?: { cwd?: string; stdin?: "ignore" }
+  opts?: { cwd?: string; stdin?: "ignore"; timeoutMs?: number; env?: Record<string, string> }
 ): Promise<string | null> {
-  try {
-    const result = await execa(cmd, args, {
-      cwd: opts?.cwd,
-      reject: false,
-      // "ignore" gives the child an empty stdin, so a tool that stops to ask a
-      // question gets EOF and exits instead of waiting forever.
-      ...(opts?.stdin ? { stdin: opts.stdin } : {}),
-    });
-    if (result.exitCode !== 0) return null;
-    return result.stdout.trim();
-  } catch {
-    return null;
-  }
+  const r = await execute(cmd, args, opts ?? {});
+  return r.code === 0 ? r.stdout.trim() : null;
 }
 
 /**
@@ -34,20 +78,13 @@ export async function capture(
   args: string[],
   opts?: { cwd?: string; env?: Record<string, string>; timeoutMs?: number }
 ): Promise<{ code: number | null; out: string }> {
-  try {
-    const r = await execa(cmd, args, {
-      cwd: opts?.cwd,
-      env: { GIT_TERMINAL_PROMPT: "0", ...opts?.env },
-      reject: false,
-      all: true,
-      stdin: "ignore",
-      timeout: opts?.timeoutMs,
-    });
-    if (r.timedOut) return { code: null, out: `${r.all ?? ""}\nTimed out.` };
-    return { code: r.exitCode ?? null, out: r.all ?? "" };
-  } catch (err) {
-    return { code: null, out: err instanceof Error ? err.message.split("\n")[0] ?? "" : "" };
-  }
+  const r = await execute(cmd, args, {
+    cwd: opts?.cwd,
+    env: { GIT_TERMINAL_PROMPT: "0", ...opts?.env },
+    stdin: "ignore",
+    timeoutMs: opts?.timeoutMs,
+  });
+  return { code: r.code, out: r.all };
 }
 
 /**

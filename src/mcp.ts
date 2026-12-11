@@ -76,7 +76,7 @@ export async function mcp(version: string): Promise<void> {
     {
       title: "Add a feature",
       description:
-        "Install ShipKit registry items into this project (runs npx shadcn add @shipkit/<item>). It plans first: if existing files would be replaced it changes nothing and lists them, and you call again with overwrite: true. Returns the files created and replaced and the env key names added. Can take a minute or more.",
+        "Install ShipKit registry items into this project (runs npx shadcn add @shipkit/<item>). It plans first: if existing files would be replaced it changes nothing and lists them, and you call again with overwrite: true. It refuses to replace a file whose current contents are not committed. Returns the files created and replaced and the env key names added. Can take a minute or more.",
       inputSchema: {
         items: z.array(z.string()).min(1).describe('Registry item names, for example ["payments", "email"]'),
         overwrite: z
@@ -94,7 +94,7 @@ export async function mcp(version: string): Promise<void> {
     {
       title: "Set an env var",
       description:
-        "Write one key to .env.local, adding it or replacing its current value. The value is stored and never returned or logged. Refuses if .env.local is not git-ignored. For a secret you do not have, ask the person for it; do not invent one.",
+        "Write one key to .env.local, adding it or replacing its current value, quoted so Next.js reads back exactly what you passed. The value is stored and never returned or logged. Refuses if .env.local is not git-ignored. For a secret you do not have, ask the person for it; do not invent one.",
       inputSchema: {
         name: z.string().describe("The env var name, for example RESEND_API_KEY"),
         value: z.string().describe("The value to store. An empty string turns the feature off."),
@@ -121,7 +121,7 @@ export async function mcp(version: string): Promise<void> {
     {
       title: "Merge template updates",
       description:
-        "Merge the upstream template's new commits into a new local branch. Never pushes, never opens a pull request, and never touches the current branch. Needs confirm: true; without it, returns what it would do.",
+        "Merge the upstream template's new commits into a new local branch. It switches the working tree to that branch and leaves it there; if the merge conflicts, it stops mid-merge on that branch for you to resolve. Never pushes, never opens a pull request, and never changes the branch you were on. The result says which branch is checked out and whether a merge is in progress. Needs confirm: true; without it, returns what it would do.",
       inputSchema: { confirm },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },

@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { isValidItem, parseItems, shadcnArgs, unansweredOverwrite } from "./add.js";
+import { isValidItem, parseItems, shadcnArgs } from "./add.js";
 import { envKeysIn, hasShipkitRegistry, makeRedactor, tail } from "./status.js";
 import { capture } from "./utils.js";
 
@@ -59,6 +59,12 @@ async function gitSnapshot(cwd: string): Promise<Map<string, string> | null> {
   return map;
 }
 
+/** The files among `paths` that git tracks. */
+async function trackedFiles(cwd: string, paths: string[]): Promise<Set<string>> {
+  const r = await capture("git", ["ls-files", "-z", "--", ...paths], { cwd });
+  return new Set(r.code === 0 ? r.out.split("\0").filter(Boolean) : []);
+}
+
 function envKeySnapshot(cwd: string): Map<string, Set<string>> {
   return new Map(ENV_FILES.map((f) => [f, envKeysIn(join(cwd, f), { includeEmpty: true })]));
 }
@@ -87,21 +93,32 @@ export async function addForAgent(
   // Plan before acting. A dry run writes nothing, so a refusal leaves the
   // project exactly as it was.
   const dry = await capture("npx", [...shadcnArgs(names, false).args, "--dry-run"], { cwd, timeoutMs: 120_000 });
-  const plan = dry.code === 0 ? parseDryRun(dry.out) : null;
   if (dry.code !== 0) {
     return { ...refuse("shadcn could not resolve those items. Read output; check the item names."), output: tail(dry.out, redact) };
   }
+  // No readable plan means no way to know what would be replaced, so stop here
+  // rather than run blind. overwrite: true does not get past this.
+  const plan = parseDryRun(dry.out);
+  if (plan === null) {
+    return {
+      ...refuse("Could not read shadcn's plan for this install, so nothing was changed: without it there is no way to tell which files would be replaced. Run shipkit add in a terminal instead."),
+      output: tail(dry.out, redact),
+    };
+  }
 
-  const willOverwrite = plan?.overwrite ?? [];
+  const willOverwrite = plan.overwrite;
   if (willOverwrite.length > 0) {
-    // Anything not committed would be gone for good, so that is never allowed.
-    const unsaved = willOverwrite.filter((f) => filesBefore?.has(f) || filesBefore === null);
+    // Only a file whose current contents are committed can be brought back.
+    // The status snapshot misses git-ignored files, so ask git which of these
+    // it tracks: untracked, ignored and modified files all count as unsaved.
+    const tracked = filesBefore === null ? new Set<string>() : await trackedFiles(cwd, willOverwrite);
+    const unsaved = willOverwrite.filter((f) => !tracked.has(f) || filesBefore?.has(f));
     if (unsaved.length > 0) {
       return {
         ...refuse(
           filesBefore === null
             ? "This would replace existing files and the folder is not a git repository, so the old versions could not be recovered. Run git init and commit first."
-            : `This would replace files with uncommitted changes: ${unsaved.join(", ")}. Commit them first, then call add again.`
+            : `This would replace files whose current contents are not committed: ${unsaved.join(", ")}. Commit them first (git add -f for an ignored file), then call add again.`
         ),
         overwritten: willOverwrite,
       };
@@ -112,14 +129,14 @@ export async function addForAgent(
           "Nothing was changed. Show the person wouldDo, and call add again with overwrite: true once they agree."
         ),
         confirmRequired: true,
-        wouldDo: `Install ${names.join(", ")}: create ${plan?.create.length ?? 0} file${plan?.create.length === 1 ? "" : "s"} and replace ${willOverwrite.length} existing one${willOverwrite.length === 1 ? "" : "s"} (listed in overwritten) with the registry's version. All of them are committed, so git can restore any local edits.`,
-        created: plan?.create ?? [],
+        wouldDo: `Install ${names.join(", ")}: create ${plan.create.length} file${plan.create.length === 1 ? "" : "s"} and replace ${willOverwrite.length} existing one${willOverwrite.length === 1 ? "" : "s"} (listed in overwritten) with the registry's version. All of them are committed, so git can restore any local edits.`,
+        created: plan.create,
         overwritten: willOverwrite,
       };
     }
   }
 
-  const { args } = shadcnArgs(names, willOverwrite.length > 0 || overwrite === true);
+  const { args } = shadcnArgs(names, willOverwrite.length > 0);
   const command = `npx ${args.join(" ")}`;
   const keysBefore = envKeySnapshot(cwd);
   const r = await capture("npx", args, { cwd, timeoutMs: 10 * 60_000 });
@@ -130,15 +147,13 @@ export async function addForAgent(
     filesBefore && filesAfter
       ? [...filesAfter].filter(([path, st]) => filesBefore.get(path) !== st).map(([path]) => path).sort()
       : [];
-  const planned = new Set([...(plan?.create ?? []), ...willOverwrite]);
+  const planned = new Set([...plan.create, ...willOverwrite]);
   const envKeysAdded = new Set<string>();
   for (const [file, keys] of keysAfter) {
     for (const k of keys) if (!keysBefore.get(file)?.has(k)) envKeysAdded.add(k);
   }
 
-  // Without a plan (an older shadcn), fall back to spotting the prompt it stops on.
-  const blocked = unansweredOverwrite(r.out);
-  const ok = r.code === 0 && !blocked;
+  const ok = r.code === 0;
   return {
     ok,
     items: names,
@@ -152,8 +167,6 @@ export async function addForAgent(
       ? envKeysAdded.size > 0
         ? "Installed. Fill in the new keys with env_set; each feature turns on when its keys exist."
         : "Installed. Call status to see which providers are configured."
-      : blocked
-        ? `Stopped: ${blocked} already exists, so shadcn wrote no source files. Call add again with overwrite: true.`
-        : "shadcn add failed. Read output for the cause; nothing was rolled back, so check the file lists.",
+      : "shadcn add failed. Read output for the cause; nothing was rolled back, so check the file lists.",
   };
 }

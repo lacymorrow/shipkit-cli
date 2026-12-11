@@ -2,16 +2,16 @@
 < {"isShipkitProject":true,"template":"bones","version":{"local":"0.2.3","latest":"0.2.3"},"upstream":{"url":"https://github.com/shipkit-io/bones.git","latestCommit":"f11c1f4ef1d07ee3c09885ba073d1ecbec9b612a","upToDate":false},"packageManager":"pnpm","database":{"configured":true},"providers":{"auth":[],"email":["resend"],"payments":[],"storage":[],"cms":[]},"envFiles":[".env.local"]}
 > doctor {}
 < {"ok":true,"summary":"Ready to build. 2 warnings.","checks":["provider:github: warn","env-empty: warn"]}
-> env_set {"name":"AUTH_GITHUB_SECRET","value":"ghs_agent_supplied_4242"}
+> env_set {"name":"AUTH_GITHUB_SECRET","value":"pa$word$1\"q"}
 < {"ok":true,"name":"AUTH_GITHUB_SECRET","file":".env.local","action":"added","next":"Saved. Restart the dev server to pick it up. Call status or doctor to see what it turned on."}
 > doctor {}
 < {"ok":true,"summary":"Ready to build. 1 warning.","checks":["env-empty: warn"]}
 > sync_check {}
 < {"ok":true,"upstream":"https://github.com/shipkit-io/bones.git","behind":3,"commits":["f11c1f4 fix(contact): escape visitor input in the owner notification email (LAC-10129) (#158)","ef35d43 fix(auth): accept the sign-up form's string redirect flag (#156)","aa0aeae fix(email): refuse real Resend writes outside production (LAC-9232) (#153)"],"filesChanged":9,"conflicts":[],"dirty":false,"next":"3 commits behind and it merges cleanly. Call sync_apply to see the plan."}
 > sync_apply {}
-< {"ok":false,"confirmRequired":true,"wouldDo":"Create local branch sync-upstream-202612110409 from main and merge 3 upstream commits (9 files) into it. It merges cleanly. Nothing is pushed and main is not touched.","branch":null,"merged":0,"conflicts":[],"next":"Nothing was changed. Show the person wouldDo, and call sync_apply with confirm: true once they agree."}
+< {"ok":false,"confirmRequired":true,"wouldDo":"Create local branch sync-upstream-202612110423 from main and merge 3 upstream commits (9 files) into it. It merges cleanly. The working tree is switched to sync-upstream-202612110423 and left there. Nothing is pushed and main is not changed.","branch":null,"checkedOut":"main","mergeInProgress":false,"merged":0,"conflicts":[],"next":"Nothing was changed. Show the person wouldDo, and call sync_apply with confirm: true once they agree."}
 > sync_apply {"confirm":true}
-< {"ok":true,"branch":"sync-upstream-202612110409","merged":3,"conflicts":[],"next":"Merged on sync-upstream-202612110409. Run the build and tests, then merge it into main or push it and open a pull request."}
+< {"ok":true,"branch":"sync-upstream-202612110423","checkedOut":"sync-upstream-202612110423","mergeInProgress":false,"merged":3,"conflicts":[],"next":"Merged. The working tree is now on sync-upstream-202612110423, not main. Run the build and tests, then merge it into main or push it and open a pull request. To go back: git checkout main."}
 > db_migrate {}
 < {"ok":false,"confirmRequired":true,"wouldDo":"Run pnpm run db:migrate (drizzle-kit migrate) to apply pending migrations to the local database in DATABASE_URL.","command":"pnpm run db:migrate","databaseTarget":"local","output":"","next":"Nothing was run. Show the person wouldDo, and call db_migrate with confirm: true once they agree."}
 > db_migrate {"confirm":true}
@@ -19,7 +19,7 @@
 > db_seed {}
 < {"ok":false,"confirmRequired":true,"wouldDo":"Run pnpm run db:seed (dotenv -e .env -- tsx scripts/seed.ts) to insert seed data into the local database in DATABASE_URL.","command":"pnpm run db:seed","databaseTarget":"local","output":"","next":"Nothing was run. Show the person wouldDo, and call db_seed with confirm: true once they agree."}
 > deploy {}
-< {"ok":false,"confirmRequired":true,"wouldDo":"Run vercel --prod --yes to build this folder and put it live in production on Vercel. The folder is not linked yet, so Vercel will create a new project for it. Branch sync-upstream-202612110409.","command":"vercel --prod --yes","url":null,"output":"","method":"vercel-cli","next":"Nothing was deployed. Show the person wouldDo, and call deploy with confirm: true once they agree."}
+< {"ok":false,"confirmRequired":true,"wouldDo":"Run vercel --prod --yes to build this folder and put it live in production on Vercel. The folder is not linked yet, so Vercel will create a new project for it. Branch sync-upstream-202612110423.","command":"vercel --prod --yes","url":null,"output":"","method":"vercel-cli","next":"Nothing was deployed. Show the person wouldDo, and call deploy with confirm: true once they agree."}
 > deploy {"confirm":true}
 < {"ok":true,"method":"vercel-cli","command":"vercel --prod --yes","url":"https://demo-stub.vercel.app","output":"(2 lines)","next":"Deployed to production."}
 > add {"items":["email"]}

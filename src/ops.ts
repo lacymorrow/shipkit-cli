@@ -102,29 +102,43 @@ export interface SyncApply {
   ok: boolean;
   confirmRequired?: true;
   wouldDo?: string;
+  /** The new branch, once it exists. */
   branch: string | null;
+  /** The branch the working tree is on when the call returns. */
+  checkedOut: string | null;
+  /** True when a merge was started and not finished: conflicts, or git stalled. */
+  mergeInProgress: boolean;
   merged: number;
   conflicts: string[];
   next: string;
 }
 
-/** Merge upstream into a new local branch. Never pushes and never opens a PR. */
+/** Long enough for a real merge, short enough that a signing or hook prompt cannot hang the server. */
+const MERGE_TIMEOUT_MS = 120_000;
+
+/**
+ * Merge upstream into a new local branch. Never pushes and never opens a PR.
+ * It does switch the working tree to that branch and leaves it there, with the
+ * merge half done if there were conflicts; the result always says where it is.
+ */
 export async function syncApply(cwd: string, confirm: boolean | undefined): Promise<SyncApply> {
   const check = await syncCheck(cwd);
-  const none = { branch: null, merged: 0, conflicts: [] };
+  const current = (await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])) ?? "HEAD";
+  const none = { branch: null, checkedOut: current, mergeInProgress: false, merged: 0, conflicts: [] };
   if (!check.ok) return { ...none, ok: false, next: check.next };
   if (check.behind === 0) return { ...none, ok: true, next: check.next };
   if (check.dirty) {
     return { ...none, ok: false, next: "The working tree has uncommitted changes. Commit or stash them, then call sync_apply again." };
   }
 
-  const current = (await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])) ?? "HEAD";
   const branch = `sync-upstream-${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "")}`;
   const wouldDo = `Create local branch ${branch} from ${current} and merge ${check.behind} upstream commit${check.behind === 1 ? "" : "s"} (${check.filesChanged} files) into it. ${
     check.conflicts.length > 0
       ? `Expect conflicts in: ${check.conflicts.join(", ")}.`
       : "It merges cleanly."
-  } Nothing is pushed and ${current} is not touched.`;
+  } The working tree is switched to ${branch} and left there${
+    check.conflicts.length > 0 ? ", mid-merge until the conflicts are resolved" : ""
+  }. Nothing is pushed and ${current} is not changed.`;
   if (confirm !== true) {
     return {
       ...none,
@@ -137,24 +151,35 @@ export async function syncApply(cwd: string, confirm: boolean | undefined): Prom
   }
 
   if ((await git(cwd, ["checkout", "-b", branch])) === null) {
-    return { ...none, ok: false, next: `Could not create branch ${branch}.` };
+    return { ...none, ok: false, next: `Could not create branch ${branch}. Nothing was changed.` };
   }
-  if (await mergeUpstream(cwd, UPSTREAM_REF)) {
+  const merged = await mergeUpstream(cwd, UPSTREAM_REF, { timeoutMs: MERGE_TIMEOUT_MS });
+  const checkedOut = (await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])) ?? branch;
+  if (merged) {
     return {
       ok: true,
       branch,
+      checkedOut,
+      mergeInProgress: false,
       merged: check.behind,
       conflicts: [],
-      next: `Merged on ${branch}. Run the build and tests, then merge it into ${current} or push it and open a pull request.`,
+      next: `Merged. The working tree is now on ${branch}, not ${current}. Run the build and tests, then merge it into ${current} or push it and open a pull request. To go back: git checkout ${current}.`,
     };
   }
+  const mergeInProgress = (await git(cwd, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])) !== null;
   const conflicts = ((await git(cwd, ["diff", "--name-only", "--diff-filter=U"])) ?? "").split("\n").filter(Boolean);
+  const backOut = `${mergeInProgress ? "git merge --abort && " : ""}git checkout ${current} && git branch -D ${branch}`;
   return {
     ok: false,
     branch,
+    checkedOut,
+    mergeInProgress,
     merged: 0,
     conflicts,
-    next: `The merge on ${branch} stopped with conflicts. Resolve the files and git commit, or back out with git merge --abort && git checkout ${current} && git branch -D ${branch}.`,
+    next:
+      conflicts.length > 0
+        ? `The merge stopped with conflicts. The working tree is on ${branch} with the merge in progress. Resolve the files in conflicts and git commit, or back out with: ${backOut}.`
+        : `git did not finish the merge within ${MERGE_TIMEOUT_MS / 1000}s or refused it; a commit hook or commit signing that needs a person is the usual cause. The working tree is on ${branch}${mergeInProgress ? " with the merge in progress" : ""}. Run git commit in a terminal to finish, or back out with: ${backOut}. If git reports an index.lock, delete .git/index.lock first.`,
   };
 }
 
@@ -171,13 +196,25 @@ export interface DbResult {
   next: string;
 }
 
-function databaseTarget(url: string | undefined): DbResult["databaseTarget"] {
+/**
+ * "local" only when the host is provably this machine. Anything else, including
+ * a host we cannot read, is "remote": a wrong "local" would hide the warning
+ * that the database may be production.
+ */
+export function databaseTarget(url: string | undefined): DbResult["databaseTarget"] {
   if (!url) return "unset";
-  const host = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/]*@)?(\[[^\]]+\]|[^:/?#]+)/i.exec(url)?.[1] ?? "";
-  // A bare name with no dot is a container or machine on this network.
-  return /^(localhost|127\.|\[::1\]|0\.0\.0\.0)/.test(host) || (host !== "" && !host.includes("."))
-    ? "local"
-    : "remote";
+  const afterScheme = /^[a-z][a-z0-9+.-]*:\/\/(.*)$/is.exec(url.trim())?.[1];
+  if (afterScheme === undefined) return "remote";
+  // A password may contain / : ? or #, so the host starts after the last @.
+  const hostAndRest = afterScheme.slice(afterScheme.lastIndexOf("@") + 1);
+  const host = (/^\[([^\]]*)\]/.exec(hostAndRest)?.[1] ?? /^[^:/?#]*/.exec(hostAndRest)?.[0] ?? "").toLowerCase();
+  const loopback =
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    /^127(\.\d{1,3}){3}$/.test(host) ||
+    host === "::1" ||
+    host === "0:0:0:0:0:0:0:1";
+  return loopback ? "local" : "remote";
 }
 
 /** Run the project's own db:migrate or db:seed script. */
@@ -205,8 +242,9 @@ export async function dbRun(
   const pm = await detectPackageManager(cwd);
   const command = `${pm} run ${script}`;
   const what = kind === "migrate" ? "apply pending migrations to" : "insert seed data into";
-  const wouldDo = `Run ${command} (${scripts[script]}) to ${what} the ${target} database in DATABASE_URL.${
-    target === "remote" ? " This is not a database on this machine; it may be production." : ""
+  // The script text is the person's own and can carry a connection string.
+  const wouldDo = `Run ${command} (${makeRedactor(cwd)(String(scripts[script]))}) to ${what} the ${target} database in DATABASE_URL.${
+    target === "remote" ? " That host is not this machine, so it may be production." : ""
   }`;
   if (confirm !== true) {
     return {

@@ -7,9 +7,11 @@ import { isValidItem, unansweredOverwrite } from "../src/add";
 import { addForAgent, parseDryRun } from "../src/agent-add";
 import { writeMcpConfig } from "../src/create";
 import { doctor } from "../src/doctor";
+import nextEnv from "@next/env";
 import { envSet } from "../src/env-set";
-import { dbRun, deployForAgent, syncApply, syncCheck } from "../src/ops";
-import { envKeysIn, getStatus, makeRedactor, stripCredentials } from "../src/status";
+import { databaseTarget, dbRun, deployForAgent, syncApply, syncCheck } from "../src/ops";
+import { mergeUpstream } from "../src/registry-unit";
+import { envKeysIn, getStatus, makeRedactor, readEnvValues, stripCredentials } from "../src/status";
 
 const dirs: string[] = [];
 function tmp(): string {
@@ -105,6 +107,59 @@ describe("status", () => {
   });
 });
 
+describe("redactor", () => {
+  test("knows production env files, short credentials and the process env", () => {
+    const dir = project({
+      ".env.production.local": "STRIPE_SECRET_KEY=prodsecretvalue\nDB_PASSWORD=pw9\nPORT=3000\n",
+      ".env.example": "EXAMPLE_KEY=not-a-real-secret\n",
+    });
+    process.env.REDIS_URL = "redis://:r3dispw@cache.internal:6379";
+    process.env.SESSION_TOKEN = "tok_from_process_env";
+    try {
+      const out = makeRedactor(dir)(
+        [
+          "stripe prodsecretvalue",
+          "password is pw9 on port 3000",
+          "REDIS_URL=redis://:r3dispw@cache.internal:6379",
+          "connecting to redis://:r3dispw@cache.internal:6379 failed",
+          "auth with r3dispw rejected",
+          "token tok_from_process_env",
+          "fallback rediss://:otherpw@elsewhere:6380 and https://ghp_tokenonly@github.com/a/b",
+          "see not-a-real-secret in the example",
+        ].join("\n")
+      );
+      for (const leak of ["prodsecretvalue", "pw9", "r3dispw", "tok_from_process_env", "otherpw", "ghp_tokenonly"]) {
+        expect(out).not.toContain(leak);
+      }
+      expect(out).toContain("port 3000");
+      expect(out).toContain("rediss://<redacted>@elsewhere:6380");
+      expect(out).toContain("not-a-real-secret");
+    } finally {
+      delete process.env.REDIS_URL;
+      delete process.env.SESSION_TOKEN;
+    }
+  });
+
+  test("a script that prints a process-env URL comes back clean", async () => {
+    const scripts = { "db:migrate": "node -e \"console.log('REDIS_URL=' + process.env.REDIS_URL); console.log('using', process.env.REDIS_URL)\"" };
+    const dir = project({
+      ...BONES,
+      "package.json": JSON.stringify({ ...PKG, scripts }),
+      ".env.local": "DATABASE_URL=postgres://u:p@localhost/app\n",
+      "node_modules/.keep": "",
+    });
+    process.env.REDIS_URL = "redis://:r3dispw@cache.internal:6379";
+    try {
+      const result = await dbRun(dir, "migrate", true);
+      expect(result.ok).toBe(true);
+      expect(result.output).toContain("using");
+      expect(JSON.stringify(result)).not.toContain("r3dispw");
+    } finally {
+      delete process.env.REDIS_URL;
+    }
+  });
+});
+
 describe("doctor", () => {
   test("names what is missing, with a fix, and no values", async () => {
     const dir = repo({
@@ -147,9 +202,61 @@ describe("env_set", () => {
     const updated = await envSet(dir, "RESEND_API_KEY", `${SECRET} with "quotes" #x`);
     expect(updated.action).toBe("updated");
     clean(updated);
-    const text = readFileSync(join(dir, ".env.local"), "utf8");
-    expect(text).toBe(`APP_SECRET=abc\nRESEND_API_KEY="${SECRET} with \\"quotes\\" #x"\n`);
     expect(envKeysIn(join(dir, ".env.local")).has("RESEND_API_KEY")).toBe(true);
+    expect(readFileSync(join(dir, ".env.local"), "utf8").startsWith("APP_SECRET=abc\n")).toBe(true);
+  });
+
+  // The reader that matters is the one Next.js uses, so check against it.
+  function nextReads(dir: string, name: string): string | undefined {
+    // Next skips .env.local when NODE_ENV is "test", which is what bun sets here.
+    const mode = process.env.NODE_ENV;
+    process.env.NODE_ENV = "development";
+    delete process.env[name];
+    try {
+      const log = { info() {}, error() {} };
+      return nextEnv.loadEnvConfig(dir, true, log, true).combinedEnv[name];
+    } finally {
+      delete process.env[name];
+      process.env.NODE_ENV = mode;
+    }
+  }
+  const TRICKY = [
+    "plain-value_123",
+    "pa$word$1",
+    'a"b',
+    "C:\\new\\dir",
+    "it's",
+    "a`b",
+    "${HOME}/x $HOME",
+    "a #not a comment",
+    "  spaces around  ",
+    'json {"k":"v","n":1}',
+    "trailing\\",
+    "\\n is two characters",
+    "postgres://user:p@ss/w$rd@db.example.com:5432/app?sslmode=require",
+    "'quoted'",
+    "=starts=with=equals",
+  ];
+
+  test("every value reads back through @next/env exactly as given", async () => {
+    const dir = repo(BONES);
+    for (const value of TRICKY) {
+      const result = await envSet(dir, "TRICKY_VALUE", value);
+      expect(result.ok).toBe(true);
+      expect(nextReads(dir, "TRICKY_VALUE")).toBe(value);
+      // Our own reader, which feeds the child env and the redactor, must agree.
+      expect(readEnvValues(dir).TRICKY_VALUE).toBe(value);
+    }
+  });
+
+  test("refuses a value it cannot store faithfully, and leaves the file alone", async () => {
+    const dir = repo({ ...BONES, ".env.local": "KEEP=1\n" });
+    for (const value of ["both ' and `", "backslash \\$ dollar"]) {
+      const result = await envSet(dir, "TRICKY_VALUE", value);
+      expect(result.ok).toBe(false);
+      expect(result.next).toContain("by hand");
+    }
+    expect(readFileSync(join(dir, ".env.local"), "utf8")).toBe("KEEP=1\n");
   });
 
   test("refuses when .env.local could be committed", async () => {
@@ -199,6 +306,66 @@ describe("add", () => {
       overwrite: ["src/lib/utils/cn.ts", "src/config/features-config.ts"],
     });
     expect(parseDryRun("something else entirely")).toBeNull();
+  });
+
+  /** Put a fake npx first on PATH: it prints `dryRun` for --dry-run and logs every real run. */
+  async function withNpx<T>(dryRun: string, body: (log: string) => Promise<T>): Promise<T> {
+    const bin = tmp();
+    const log = join(bin, "runs.log");
+    writeFileSync(join(bin, "plan.txt"), dryRun);
+    writeFileSync(
+      join(bin, "npx"),
+      `#!/bin/sh\ncase "$*" in *--dry-run*) cat "${bin}/plan.txt";; *) echo "$*" >> "${log}"; echo changed > src/a.ts;; esac\n`
+    );
+    chmodSync(join(bin, "npx"), 0o755);
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      return await body(log);
+    } finally {
+      process.env.PATH = path;
+    }
+  }
+  const PLAN = "├ Files (1) ~1 overwrite\n│ ~ src/a.ts   overwrite\n";
+
+  test("fails closed when the plan cannot be read, even with overwrite: true", async () => {
+    const dir = repo({ ...BONES, "src/a.ts": "mine\n" });
+    writeFileSync(join(dir, "src/a.ts"), "uncommitted edit\n");
+    await withNpx("some new output format nobody has seen", async (log) => {
+      const result = await addForAgent(dir, ["email"], true);
+      expect(result.ok).toBe(false);
+      expect(result.next).toContain("Could not read shadcn's plan");
+      expect(existsSync(log)).toBe(false);
+    });
+    expect(readFileSync(join(dir, "src/a.ts"), "utf8")).toBe("uncommitted edit\n");
+  });
+
+  test("will not replace a git-ignored or modified file, even with overwrite: true", async () => {
+    const ignored = repo({ ...BONES, ".gitignore": "src/a.ts\n", "src/a.ts": "ignored, so never committed\n" });
+    const modified = repo({ ...BONES, "src/a.ts": "v1\n" });
+    writeFileSync(join(modified, "src/a.ts"), "v2 not committed\n");
+    await withNpx(PLAN, async (log) => {
+      for (const dir of [ignored, modified]) {
+        const result = await addForAgent(dir, ["email"], true);
+        expect(result.ok).toBe(false);
+        expect(result.confirmRequired).toBeUndefined();
+        expect(result.next).toContain("not committed: src/a.ts");
+      }
+      expect(existsSync(log)).toBe(false);
+    });
+    expect(readFileSync(join(ignored, "src/a.ts"), "utf8")).toBe("ignored, so never committed\n");
+  });
+
+  test("asks first for a committed file, then replaces it with overwrite: true", async () => {
+    const dir = repo({ ...BONES, "src/a.ts": "committed\n" });
+    await withNpx(PLAN, async (log) => {
+      const asked = await addForAgent(dir, ["email"]);
+      expect(asked).toMatchObject({ ok: false, confirmRequired: true, overwritten: ["src/a.ts"] });
+      expect(existsSync(log)).toBe(false);
+      const done = await addForAgent(dir, ["email"], true);
+      expect(done).toMatchObject({ ok: true, overwritten: ["src/a.ts"] });
+      expect(readFileSync(log, "utf8")).toContain("--overwrite");
+    });
   });
 
   test("spots the overwrite prompt an older shadcn stops on", () => {
@@ -254,6 +421,38 @@ describe("sync", () => {
     expect(result.next).toContain("uncommitted");
   });
 
+  test("apply says where it left the working tree, clean or mid-merge", async () => {
+    const { upstream, dir } = pair();
+    commit(upstream, "a.txt", "theirs\n");
+    commit(dir, "a.txt", "ours\n");
+    const refused = await syncApply(dir, undefined);
+    expect(refused).toMatchObject({ checkedOut: "main", mergeInProgress: false });
+    expect(refused.wouldDo).toContain("left there, mid-merge");
+
+    const result = await syncApply(dir, true);
+    expect(result).toMatchObject({ ok: false, mergeInProgress: true, conflicts: ["a.txt"] });
+    expect(result.checkedOut).toBe(result.branch);
+    expect(result.next).toContain(`on ${result.branch} with the merge in progress`);
+    expect(result.next).toContain("git merge --abort && git checkout main");
+    expect(git(dir, "rev-parse", "--abbrev-ref", "HEAD")).toBe(result.branch ?? "");
+  });
+
+  test("a merge that waits on a hook is killed by the timeout", async () => {
+    const { upstream, dir } = pair();
+    commit(upstream, "b.txt", "new\n");
+    git(dir, "fetch", "-q", "upstream");
+    // A hook that never returns, like a signing prompt nobody can answer.
+    mkdirSync(join(dir, "hooks"));
+    for (const hook of ["pre-merge-commit", "pre-commit"]) {
+      writeFileSync(join(dir, "hooks", hook), "#!/bin/sh\nsleep 60\n");
+      chmodSync(join(dir, "hooks", hook), 0o755);
+    }
+    git(dir, "config", "core.hooksPath", join(dir, "hooks"));
+    const started = Date.now();
+    expect(await mergeUpstream(dir, "upstream/main", { timeoutMs: 1500 })).toBe(false);
+    expect(Date.now() - started).toBeLessThan(20_000);
+  }, 30_000);
+
   test("says what to do without an upstream remote", async () => {
     const result = await syncCheck(repo(BONES));
     expect(result.ok).toBe(false);
@@ -293,6 +492,52 @@ describe("db", () => {
     expect((await dbRun(project(files(DB_URL)), "seed", true)).next).toContain("no db:seed script");
     const unset = await dbRun(project({ ...files(DB_URL), ".env.local": "" }), "migrate", true);
     expect(unset.next).toContain("DATABASE_URL is not set");
+  });
+});
+
+describe("database target", () => {
+  test("is local only for a loopback host", () => {
+    for (const url of [
+      "postgres://u:p@localhost:5432/app",
+      "postgres://u:p@127.0.0.1/app",
+      "postgres://u:p@[::1]:5432/app",
+      "postgres://u:p/with/slash@localhost/app",
+      "postgres://localhost/app",
+      "postgres://u:p@db.localhost/app",
+    ]) {
+      expect(databaseTarget(url)).toBe("local");
+    }
+    for (const url of [
+      "postgres://u:p@db.example.com/app",
+      "postgres://u:p@[2001:db8::1]:5432/app",
+      "postgres://u:p@prod-db:5432/app",
+      "postgres://u:pa/ss@db.example.com/app",
+      "postgres://u:p@localhost@db.example.com/app",
+      "postgres://u:localhost/x@db.example.com/app",
+      "postgres://u:p@10.0.0.5/app",
+      "postgres://u:p@localhost.evil.com/app",
+      "postgres:///app?host=db.example.com",
+      "not a url",
+    ]) {
+      expect(databaseTarget(url)).toBe("remote");
+    }
+    expect(databaseTarget(undefined)).toBe("unset");
+  });
+
+  test("the refusal warns about production and does not echo a secret in the script", async () => {
+    const scripts = { "db:seed": `DATABASE_URL=${DB_URL} tsx scripts/seed.ts --token ${SECRET}` };
+    const dir = project({
+      ...BONES,
+      "package.json": JSON.stringify({ ...PKG, scripts }),
+      ".env.local": `DATABASE_URL=postgres://u:pa/ss@prod-db:5432/app\nSEED_TOKEN=${SECRET}\n`,
+      "node_modules/.keep": "",
+    });
+    const result = await dbRun(dir, "seed", undefined);
+    expect(result).toMatchObject({ confirmRequired: true, databaseTarget: "remote" });
+    expect(result.wouldDo).toContain("may be production");
+    expect(result.wouldDo).toContain("tsx scripts/seed.ts");
+    clean(result);
+    expect(result.wouldDo).not.toContain("db.example.com");
   });
 });
 

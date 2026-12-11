@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { execa } from "execa";
 import { UPSTREAM_REMOTE } from "./constants.js";
@@ -56,9 +56,22 @@ export const PROVIDERS: Record<string, Record<string, string[]>> = {
   cms: { payload: ["PAYLOAD_SECRET"] },
 };
 
+/**
+ * Decode the right-hand side of a dotenv line the way dotenv does: quotes come
+ * off, a double-quoted value turns \n into a newline, and \$ is a literal $.
+ * `expands` is true when the value still refers to another variable.
+ */
+function decodeEnvValue(raw: string): { value: string; expands: boolean } {
+  const quoted = /^(['"`])([\s\S]*)\1/.exec(raw);
+  let value = quoted ? (quoted[2] ?? "") : raw.replace(/\s+#.*$/, "").trim();
+  if (quoted?.[1] === '"') value = value.replace(/\\n/g, "\n").replace(/\\r/g, "\r");
+  const expands = /(^|[^\\])\$[A-Za-z_{]/.test(value);
+  return { value: value.replace(/\\\$/g, "$"), expands };
+}
+
 /** KEY -> value for one dotenv file. Values stay inside this process. */
-function parseEnvFile(file: string): Map<string, string> {
-  const vars = new Map<string, string>();
+function parseEnvFile(file: string): Map<string, { value: string; expands: boolean }> {
+  const vars = new Map<string, { value: string; expands: boolean }>();
   let text: string;
   try {
     text = readFileSync(file, "utf8");
@@ -67,10 +80,7 @@ function parseEnvFile(file: string): Map<string, string> {
   }
   for (const line of text.split("\n")) {
     const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
-    if (!m?.[1]) continue;
-    const raw = (m[2] ?? "").trim();
-    const quoted = /^(['"])(.*)\1$/.exec(raw);
-    vars.set(m[1], quoted ? (quoted[2] ?? "") : raw.replace(/\s+#.*$/, "").trim());
+    if (m?.[1]) vars.set(m[1], decodeEnvValue((m[2] ?? "").trim()));
   }
   return vars;
 }
@@ -78,39 +88,90 @@ function parseEnvFile(file: string): Map<string, string> {
 /** Names of the keys set to a non-empty value in one dotenv file. */
 export function envKeysIn(file: string, opts?: { includeEmpty?: boolean }): Set<string> {
   const keys = new Set<string>();
-  for (const [k, v] of parseEnvFile(file)) if (v || opts?.includeEmpty) keys.add(k);
+  for (const [k, v] of parseEnvFile(file)) if (v.value || opts?.includeEmpty) keys.add(k);
   return keys;
 }
 
 /**
- * The project's env files merged the way Next.js loads them. Used only to hand
- * to a child process and to build a redactor; never put this in a tool result.
+ * The project's env files merged the way Next.js loads them in development.
+ * Handed to a child process only; never put this in a tool result. A value
+ * that refers to another variable is left out, so the project's own loader
+ * expands it instead of the child getting it half done.
  */
 export function readEnvValues(cwd: string): Record<string, string> {
   const values: Record<string, string> = {};
   for (const name of ENV_FILES) {
-    for (const [k, v] of parseEnvFile(join(cwd, name))) if (v) values[k] = v;
+    for (const [k, v] of parseEnvFile(join(cwd, name))) {
+      if (v.value && !v.expands) values[k] = v.value;
+      else delete values[k];
+    }
   }
   return values;
 }
 
+/** Every .env* file in the project that can hold real values, production ones included. */
+function secretFiles(cwd: string): string[] {
+  try {
+    return readdirSync(cwd).filter((f) => /^\.env(\.|$)/.test(f) && !/\.(example|sample|template)$/.test(f));
+  } catch {
+    return [];
+  }
+}
+
+/** A name that says its value is a credential, so even a short value is hidden. */
+const SECRET_NAME = /SECRET|TOKEN|PASSWORD|PASSWD|PASS$|CREDENTIAL|PRIVATE|API_?KEY|ACCESS_?KEY|_KEY$|_URL$|_URI$|_DSN$|^DSN$/i;
+
+/** The user and password parts of a URL, which a driver may print on their own. */
+function urlCredentials(value: string): string[] {
+  const m = /^[a-z][a-z0-9+.-]*:\/\/([^\s]*)@/i.exec(value);
+  if (!m?.[1]) return [];
+  const at = m[1].indexOf(":");
+  const parts = at < 0 ? [m[1]] : [m[1].slice(0, at), m[1].slice(at + 1)];
+  return parts.flatMap((p) => {
+    try {
+      return [p, decodeURIComponent(p)];
+    } catch {
+      return [p];
+    }
+  });
+}
+
 /**
  * Returns a function that removes secrets from text before it is shown to an
- * agent: every env value in the project, credentials inside URLs, anything
- * after KEY= on a line, and the absolute path of the project.
+ * agent. It knows the values in every .env* file of the project and the
+ * credential-looking values in the process env, and it also strips the
+ * credentials from any URL, the value in any KEY=value, and the absolute
+ * path of the project.
+ *
+ * Values under 6 characters are only hidden when their name marks them as a
+ * credential, and never under 3: hiding "true" or "3000" everywhere would
+ * wreck the output without protecting anything.
  */
 export function makeRedactor(cwd: string): (text: string) => string {
-  const secrets = [...new Set(Object.values(readEnvValues(cwd)))]
-    .filter((v) => v.length >= 6)
-    .sort((a, b) => b.length - a.length);
+  const secrets = new Set<string>();
+  const consider = (name: string, value: string | undefined) => {
+    if (!value) return;
+    const named = SECRET_NAME.test(name);
+    if (value.length >= (named ? 3 : 6)) secrets.add(value);
+    for (const part of urlCredentials(value)) if (part.length >= 3) secrets.add(part);
+  };
+  for (const file of secretFiles(cwd)) {
+    for (const [k, v] of parseEnvFile(join(cwd, file))) consider(k, v.value);
+  }
+  for (const [k, v] of Object.entries(process.env)) {
+    if (SECRET_NAME.test(k) || urlCredentials(v ?? "").length > 0) consider(k, v);
+  }
+  // Longest first, so a value that contains another is replaced whole.
+  const ordered = [...secrets].sort((a, b) => b.length - a.length);
+
   return (text) => {
     let out = text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "");
-    for (const s of secrets) out = out.split(s).join("<redacted>");
+    for (const s of ordered) out = out.split(s).join("<redacted>");
     // Absolute paths carry the person's username and are noise to an agent.
     out = out.split(cwd).join(".");
     return out
-      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1<redacted>@")
-      .replace(/\b([A-Z][A-Z0-9_]{2,})=\S.*$/gm, "$1=<redacted>");
+      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s"'<>]*@/gi, "$1<redacted>@")
+      .replace(/\b([A-Z][A-Z0-9_]{2,})=("[^"\n]*"|'[^'\n]*'|`[^`\n]*`|\S+)/g, "$1=<redacted>");
   };
 }
 

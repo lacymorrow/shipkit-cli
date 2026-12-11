@@ -17,10 +17,23 @@ export interface EnvSetResult {
 
 const FILE = ".env.local";
 
-/** dotenv-safe form of a value: bare when it can be, double-quoted otherwise. */
-function serialize(value: string): string {
-  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
-  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+/**
+ * The text to put after NAME= so that dotenv and dotenv-expand, which Next.js
+ * uses, read back exactly `value`. Returns null when no form can hold it.
+ *
+ * Single quotes and backticks keep every character as written. Double quotes
+ * do not (they turn \n into a newline), so they are never used. The one thing
+ * that is still special inside quotes is $, which dotenv-expand treats as a
+ * variable unless it is written \$.
+ */
+export function serializeEnvValue(value: string): string | null {
+  if (/^[A-Za-z0-9_@%+=:,./-]*$/.test(value)) return value;
+  // A backslash right before a $ would be read as the escape for it.
+  if (/\\\$/.test(value)) return null;
+  const body = value.replace(/\$/g, "\\$");
+  if (!value.includes("'")) return `'${body}'`;
+  if (!value.includes("`")) return `\`${body}\``;
+  return null;
 }
 
 export async function envSet(cwd: string, name: string, value: string): Promise<EnvSetResult> {
@@ -43,7 +56,11 @@ export async function envSet(cwd: string, name: string, value: string): Promise<
 
   const path = join(cwd, FILE);
   const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n") : [];
-  const entry = `${name}=${serialize(value)}`;
+  const written = serializeEnvValue(value);
+  if (written === null) {
+    return refuse("This value cannot be stored in a way Next.js reads back unchanged (it has both a single quote and a backtick, or a backslash before a $). Ask the person to add it to .env.local by hand.");
+  }
+  const entry = `${name}=${written}`;
   const at = lines.findIndex((l) => new RegExp(`^\\s*(?:export\\s+)?${name}\\s*=`).test(l));
   if (at >= 0) {
     lines[at] = entry;
