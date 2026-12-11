@@ -1,0 +1,168 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import { addForAgent } from "./agent-add.js";
+import { doctor } from "./doctor.js";
+import { envSet } from "./env-set.js";
+import { dbRun, deployForAgent, syncApply, syncCheck } from "./ops.js";
+import { getStatus } from "./status.js";
+
+/**
+ * `shipkit mcp`: a stdio MCP server so a coding agent can operate the ShipKit
+ * or Bones project in the folder it was started from.
+ *
+ * stdout is the protocol channel. Nothing in this file, or anything it calls,
+ * may print to stdout; child processes run with captured output for that reason.
+ *
+ * Three kinds of tool:
+ *   read only          status, doctor, sync_check
+ *   writes the project add, env_set
+ *   needs confirm      db_migrate, db_seed, sync_apply, deploy
+ */
+
+function reply(data: object) {
+  // Lead with the verdict so an agent, or a person reading a log, sees it first.
+  const { ok, confirmRequired, wouldDo, ...rest } = data as Record<string, unknown>;
+  const ordered = {
+    ...(ok === undefined ? {} : { ok }),
+    ...(confirmRequired ? { confirmRequired } : {}),
+    ...(wouldDo ? { wouldDo } : {}),
+    ...rest,
+  };
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(ordered, null, 2) }],
+    structuredContent: ordered,
+    // Asking for confirmation is the tool working, not the tool failing.
+    isError: ok === false && !confirmRequired,
+  };
+}
+
+const READ_ONLY = { readOnlyHint: true, openWorldHint: true };
+const confirm = z
+  .boolean()
+  .optional()
+  .describe("Leave unset first: the tool then changes nothing and returns wouldDo. Set true only after the person has agreed to it.");
+
+export async function mcp(version: string): Promise<void> {
+  const cwd = process.cwd();
+  const server = new McpServer({ name: "shipkit", version });
+
+  server.registerTool(
+    "status",
+    {
+      title: "Project status",
+      description:
+        "Report on the ShipKit or Bones project in the current folder: whether it is one, its template version against the latest upstream, which providers are configured, and whether a database is set. Read only. Env vars are reported by name, never by value. Call this first.",
+      inputSchema: {},
+      annotations: READ_ONLY,
+    },
+    async () => reply(await getStatus(cwd))
+  );
+
+  server.registerTool(
+    "doctor",
+    {
+      title: "Check the project",
+      description:
+        "Find what would stop this project from building or running: missing env keys, half-configured providers, missing dependencies, wrong Node version. Read only. Every problem comes with a fix. Call it when something does not work, and before deploy.",
+      inputSchema: {},
+      annotations: READ_ONLY,
+    },
+    async () => reply(await doctor(cwd))
+  );
+
+  server.registerTool(
+    "add",
+    {
+      title: "Add a feature",
+      description:
+        "Install ShipKit registry items into this project (runs npx shadcn add @shipkit/<item>). It plans first: if existing files would be replaced it changes nothing and lists them, and you call again with overwrite: true. It refuses to replace a file whose current contents are not committed. Returns the files created and replaced and the env key names added. Can take a minute or more.",
+      inputSchema: {
+        items: z.array(z.string()).min(1).describe('Registry item names, for example ["payments", "email"]'),
+        overwrite: z
+          .boolean()
+          .optional()
+          .describe("Replace existing files. Only set this after a first call listed what would be replaced."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+    async ({ items, overwrite }) => reply(await addForAgent(cwd, items, overwrite))
+  );
+
+  server.registerTool(
+    "env_set",
+    {
+      title: "Set an env var",
+      description:
+        "Write one key to .env.local, adding it or replacing its current value, quoted so Next.js reads back exactly what you passed. The value is stored and never returned or logged. Refuses if .env.local is not git-ignored. For a secret you do not have, ask the person for it; do not invent one.",
+      inputSchema: {
+        name: z.string().describe("The env var name, for example RESEND_API_KEY"),
+        value: z.string().describe("The value to store. An empty string turns the feature off."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ name, value }) => reply(await envSet(cwd, name, value))
+  );
+
+  server.registerTool(
+    "sync_check",
+    {
+      title: "Check for template updates",
+      description:
+        "Fetch the upstream template and report how many commits this project is behind, what they are, and whether merging them would conflict. Changes no files.",
+      inputSchema: {},
+      annotations: READ_ONLY,
+    },
+    async () => reply(await syncCheck(cwd))
+  );
+
+  server.registerTool(
+    "sync_apply",
+    {
+      title: "Merge template updates",
+      description:
+        "Merge the upstream template's new commits into a new local branch. It switches the working tree to that branch and leaves it there; if the merge conflicts, it stops mid-merge on that branch for you to resolve. Never pushes, never opens a pull request, and never changes the branch you were on. The result says which branch is checked out and whether a merge is in progress. Needs confirm: true; without it, returns what it would do.",
+      inputSchema: { confirm },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    },
+    async ({ confirm }) => reply(await syncApply(cwd, confirm))
+  );
+
+  server.registerTool(
+    "db_migrate",
+    {
+      title: "Run database migrations",
+      description:
+        "Run the project's db:migrate script against the database in DATABASE_URL. Needs confirm: true; without it, returns the command and whether the database is local or remote.",
+      inputSchema: { confirm },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+    async ({ confirm }) => reply(await dbRun(cwd, "migrate", confirm))
+  );
+
+  server.registerTool(
+    "db_seed",
+    {
+      title: "Seed the database",
+      description:
+        "Run the project's db:seed script to insert starter data into the database in DATABASE_URL. Needs confirm: true; without it, returns the command and whether the database is local or remote.",
+      inputSchema: { confirm },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+    async ({ confirm }) => reply(await dbRun(cwd, "seed", confirm))
+  );
+
+  server.registerTool(
+    "deploy",
+    {
+      title: "Deploy to production",
+      description:
+        "Deploy this project to production with the Vercel CLI, or the repo's deploy workflow if there is no CLI. Needs confirm: true; without it, returns the exact command and what it would put live. Call doctor first.",
+      inputSchema: { confirm },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+    async ({ confirm }) => reply(await deployForAgent(cwd, confirm))
+  );
+
+  await server.connect(new StdioServerTransport());
+}
