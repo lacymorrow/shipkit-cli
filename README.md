@@ -40,7 +40,7 @@ shipkit sync --yes --direct
 
 ## Use it from your coding agent
 
-`shipkit mcp` is an MCP server for the project in the current folder. It works on free Bones projects and on ShipKit. New projects get a `.mcp.json`, so Claude Code finds it on its own and asks once before using it.
+`shipkit mcp` is an MCP server for the project in the current folder. It works on free Bones projects and on ShipKit. New projects get a `.mcp.json` and a `.cursor/mcp.json`, so Claude Code and Cursor find it on their own and ask once before using it.
 
 To add it to an existing project, run this from the project root:
 
@@ -52,12 +52,20 @@ claude mcp add shipkit -- npx -y create-shipkit-app@latest mcp
 codex mcp add shipkit -- npx -y create-shipkit-app@latest mcp
 ```
 
-For Cursor, put the same `mcpServers` block from `.mcp.json` in `.cursor/mcp.json`.
-
 | Tool | What it does |
 |------|--------------|
-| `status` | Read only. Says whether this is a ShipKit or Bones project, its template version against the latest upstream, which providers are configured, and whether `DATABASE_URL` is set. Env vars are reported by name, never by value. |
-| `add` | Installs registry items, the same as `shipkit add`. Returns the files it changed and the names of the env keys it added. If a file already exists it stops and asks the agent to call again with `overwrite: true`. |
+| `status` | Says whether this is a ShipKit or Bones project, its template version against the latest upstream, which providers are configured, and whether `DATABASE_URL` is set. |
+| `doctor` | Finds what would stop a build: missing env keys, half-configured providers, missing dependencies, an old Node. Every problem comes with a fix. |
+| `sync_check` | Fetches the template and reports how many commits you're behind and whether merging them would conflict. |
+| `add` | Installs registry items, the same as `shipkit add`. It plans first, and if existing files would be replaced it changes nothing until called again with `overwrite: true`. It never replaces a file with uncommitted changes. |
+| `env_set` | Writes one key to `.env.local`. Refuses if that file isn't git-ignored. |
+| `sync_apply` | Merges template updates into a new local branch. It doesn't push. |
+| `db_migrate`, `db_seed` | Run the project's own `db:migrate` and `db:seed` scripts. |
+| `deploy` | Deploys to production with the Vercel CLI, or the repo's deploy workflow. |
+
+The first three only read. `sync_apply`, `db_migrate`, `db_seed` and `deploy` do nothing unless called with `confirm: true`; without it they return a `wouldDo` line describing exactly what would happen, so the agent can show you first.
+
+Env values never appear in a tool result. Tools report env vars by name, and command output is scrubbed of the values in your env files before the agent sees it.
 
 ## Requirements
 

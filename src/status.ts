@@ -29,13 +29,13 @@ export interface ProjectStatus {
 }
 
 /** Env files a Next.js dev server loads, lowest precedence first. */
-const ENV_FILES = [".env", ".env.development", ".env.local", ".env.development.local"];
+export const ENV_FILES = [".env", ".env.development", ".env.local", ".env.development.local"];
 
 /**
  * A provider counts as configured when every key in its list is set to a
  * non-empty value. Names come from the Bones .env.example.
  */
-const PROVIDERS: Record<string, Record<string, string[]>> = {
+export const PROVIDERS: Record<string, Record<string, string[]>> = {
   auth: {
     github: ["AUTH_GITHUB_ID", "AUTH_GITHUB_SECRET"],
     google: ["AUTH_GOOGLE_ID", "AUTH_GOOGLE_SECRET"],
@@ -48,7 +48,6 @@ const PROVIDERS: Record<string, Record<string, string[]>> = {
   payments: {
     stripe: ["STRIPE_SECRET_KEY"],
     polar: ["POLAR_ACCESS_TOKEN"],
-    lemonsqueezy: ["LEMONSQUEEZY_API_KEY"],
   },
   storage: {
     s3: ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_BUCKET_NAME"],
@@ -57,22 +56,71 @@ const PROVIDERS: Record<string, Record<string, string[]>> = {
   cms: { payload: ["PAYLOAD_SECRET"] },
 };
 
-/** Names of the keys set to a non-empty value in one dotenv file. */
-export function envKeysIn(file: string, opts?: { includeEmpty?: boolean }): Set<string> {
-  const keys = new Set<string>();
+/** KEY -> value for one dotenv file. Values stay inside this process. */
+function parseEnvFile(file: string): Map<string, string> {
+  const vars = new Map<string, string>();
   let text: string;
   try {
     text = readFileSync(file, "utf8");
   } catch {
-    return keys;
+    return vars;
   }
   for (const line of text.split("\n")) {
     const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
     if (!m?.[1]) continue;
-    const value = (m[2] ?? "").replace(/\s+#.*$/, "").trim().replace(/^(['"])(.*)\1$/, "$2");
-    if (value || opts?.includeEmpty) keys.add(m[1]);
+    const raw = (m[2] ?? "").trim();
+    const quoted = /^(['"])(.*)\1$/.exec(raw);
+    vars.set(m[1], quoted ? (quoted[2] ?? "") : raw.replace(/\s+#.*$/, "").trim());
   }
+  return vars;
+}
+
+/** Names of the keys set to a non-empty value in one dotenv file. */
+export function envKeysIn(file: string, opts?: { includeEmpty?: boolean }): Set<string> {
+  const keys = new Set<string>();
+  for (const [k, v] of parseEnvFile(file)) if (v || opts?.includeEmpty) keys.add(k);
   return keys;
+}
+
+/**
+ * The project's env files merged the way Next.js loads them. Used only to hand
+ * to a child process and to build a redactor; never put this in a tool result.
+ */
+export function readEnvValues(cwd: string): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const name of ENV_FILES) {
+    for (const [k, v] of parseEnvFile(join(cwd, name))) if (v) values[k] = v;
+  }
+  return values;
+}
+
+/**
+ * Returns a function that removes secrets from text before it is shown to an
+ * agent: every env value in the project, credentials inside URLs, anything
+ * after KEY= on a line, and the absolute path of the project.
+ */
+export function makeRedactor(cwd: string): (text: string) => string {
+  const secrets = [...new Set(Object.values(readEnvValues(cwd)))]
+    .filter((v) => v.length >= 6)
+    .sort((a, b) => b.length - a.length);
+  return (text) => {
+    let out = text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "");
+    for (const s of secrets) out = out.split(s).join("<redacted>");
+    // Absolute paths carry the person's username and are noise to an agent.
+    out = out.split(cwd).join(".");
+    return out
+      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1<redacted>@")
+      .replace(/\b([A-Z][A-Z0-9_]{2,})=\S.*$/gm, "$1=<redacted>");
+  };
+}
+
+/** The last non-empty lines of a command's output, redacted. */
+export function tail(text: string, redact: (t: string) => string, lines = 25): string {
+  return redact(text)
+    .split("\n")
+    .filter((l) => l.trim())
+    .slice(-lines)
+    .join("\n");
 }
 
 /** Names of every key set in the project's env files or the process env. */
@@ -89,7 +137,7 @@ export function configuredEnvKeys(cwd: string): { keys: Set<string>; files: stri
   return { keys, files };
 }
 
-function readJson(path: string): Record<string, unknown> | null {
+export function readJson(path: string): Record<string, unknown> | null {
   try {
     return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
   } catch {

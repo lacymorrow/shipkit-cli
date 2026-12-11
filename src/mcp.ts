@@ -1,135 +1,47 @@
-import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { execa } from "execa";
 import { z } from "zod";
-import { isValidItem, parseItems, shadcnArgs, unansweredOverwrite } from "./add.js";
-import { envKeysIn, getStatus, hasShipkitRegistry } from "./status.js";
+import { addForAgent } from "./agent-add.js";
+import { doctor } from "./doctor.js";
+import { envSet } from "./env-set.js";
+import { dbRun, deployForAgent, syncApply, syncCheck } from "./ops.js";
+import { getStatus } from "./status.js";
 
 /**
  * `shipkit mcp`: a stdio MCP server so a coding agent can operate the ShipKit
  * or Bones project in the folder it was started from.
  *
  * stdout is the protocol channel. Nothing in this file, or anything it calls,
- * may print to stdout; child processes run with piped output for that reason.
+ * may print to stdout; child processes run with captured output for that reason.
+ *
+ * Three kinds of tool:
+ *   read only          status, doctor, sync_check
+ *   writes the project add, env_set
+ *   needs confirm      db_migrate, db_seed, sync_apply, deploy
  */
 
-const ENV_FILES = [".env.local", ".env.example", ".env"];
-
-export interface AddResult {
-  ok: boolean;
-  items: string[];
-  command: string;
-  overwrite: boolean;
-  filesChanged: string[];
-  /** Names only. The agent or the person fills the values in. */
-  envKeysAdded: string[];
-  /** Last lines of shadcn's output, with anything after KEY= removed. */
-  output: string;
-  next: string;
-}
-
-/** `git status --porcelain` as a path -> status map, or null outside a git repo. */
-async function gitSnapshot(cwd: string): Promise<Map<string, string> | null> {
-  const r = await execa("git", ["status", "--porcelain", "--untracked-files=all"], {
-    cwd,
-    reject: false,
-  });
-  if (r.exitCode !== 0) return null;
-  const map = new Map<string, string>();
-  for (const line of r.stdout.split("\n")) {
-    if (line.length > 3) map.set(line.slice(3), line.slice(0, 2));
-  }
-  return map;
-}
-
-function envKeySnapshot(cwd: string): Map<string, Set<string>> {
-  return new Map(ENV_FILES.map((f) => [f, envKeysIn(join(cwd, f), { includeEmpty: true })]));
-}
-
-/** Keep the tail of a tool's output and never echo an env value. */
-export function redactOutput(text: string, lines = 25): string {
-  return text
-    .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "")
-    .split("\n")
-    .filter((l) => l.trim())
-    .slice(-lines)
-    .map((l) => l.replace(/\b([A-Z][A-Z0-9_]{2,})=\S.*$/, "$1=<redacted>"))
-    .join("\n");
-}
-
-/** Run `shadcn add` for the agent and report what it changed on disk. */
-export async function addForAgent(
-  cwd: string,
-  items: string[],
-  overwriteOpt?: boolean
-): Promise<AddResult> {
-  const names = parseItems(items);
-  const { args, overwrite } = shadcnArgs(names, overwriteOpt);
-  const command = `npx ${args.join(" ")}`;
-  const base = { items: names, command, overwrite, filesChanged: [], envKeysAdded: [] };
-
-  if (names.length === 0) {
-    return { ...base, ok: false, output: "", next: "Name at least one item, for example payments." };
-  }
-  const bad = names.filter((n) => !isValidItem(n));
-  if (bad.length > 0) {
-    return {
-      ...base,
-      ok: false,
-      output: "",
-      next: `Not a registry item name: ${bad.join(", ")}. Use lowercase names like payments or email.`,
-    };
-  }
-  if (!hasShipkitRegistry(cwd)) {
-    return {
-      ...base,
-      ok: false,
-      output: "",
-      next: "This folder has no @shipkit registry in components.json. Call status to check the project, and run from the project root.",
-    };
-  }
-
-  const filesBefore = await gitSnapshot(cwd);
-  const keysBefore = envKeySnapshot(cwd);
-  const r = await execa("npx", args, { cwd, reject: false, all: true, stdin: "ignore" });
-  const filesAfter = await gitSnapshot(cwd);
-  const keysAfter = envKeySnapshot(cwd);
-
-  const filesChanged =
-    filesBefore && filesAfter
-      ? [...filesAfter].filter(([path, st]) => filesBefore.get(path) !== st).map(([path]) => path)
-      : [];
-  const envKeysAdded = new Set<string>();
-  for (const [file, keys] of keysAfter) {
-    for (const k of keys) if (!keysBefore.get(file)?.has(k)) envKeysAdded.add(k);
-  }
-
-  const blocked = unansweredOverwrite(r.all ?? "");
-  const ok = r.exitCode === 0 && !blocked;
+function reply(data: object) {
+  // Lead with the verdict so an agent, or a person reading a log, sees it first.
+  const { ok, confirmRequired, wouldDo, ...rest } = data as Record<string, unknown>;
+  const ordered = {
+    ...(ok === undefined ? {} : { ok }),
+    ...(confirmRequired ? { confirmRequired } : {}),
+    ...(wouldDo ? { wouldDo } : {}),
+    ...rest,
+  };
   return {
-    ...base,
-    ok,
-    filesChanged: filesChanged.sort(),
-    envKeysAdded: [...envKeysAdded].sort(),
-    output: redactOutput(r.all ?? ""),
-    next: ok
-      ? envKeysAdded.size > 0
-        ? "Fill in the new keys in .env.local. Each feature turns on when its keys exist."
-        : "Installed. Call status to see which providers are configured."
-      : blocked
-        ? `Stopped: ${blocked} already exists, so shadcn wrote no source files. Call add again with overwrite: true to replace it, after checking the file has no local edits worth keeping.`
-        : "shadcn add failed. Read output for the cause; nothing was rolled back, so check filesChanged.",
+    content: [{ type: "text" as const, text: JSON.stringify(ordered, null, 2) }],
+    structuredContent: ordered,
+    // Asking for confirmation is the tool working, not the tool failing.
+    isError: ok === false && !confirmRequired,
   };
 }
 
-function reply(data: object, isError = false) {
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
-    structuredContent: data as Record<string, unknown>,
-    isError,
-  };
-}
+const READ_ONLY = { readOnlyHint: true, openWorldHint: true };
+const confirm = z
+  .boolean()
+  .optional()
+  .describe("Leave unset first: the tool then changes nothing and returns wouldDo. Set true only after the person has agreed to it.");
 
 export async function mcp(version: string): Promise<void> {
   const cwd = process.cwd();
@@ -142,9 +54,21 @@ export async function mcp(version: string): Promise<void> {
       description:
         "Report on the ShipKit or Bones project in the current folder: whether it is one, its template version against the latest upstream, which providers are configured, and whether a database is set. Read only. Env vars are reported by name, never by value. Call this first.",
       inputSchema: {},
-      annotations: { readOnlyHint: true, openWorldHint: true },
+      annotations: READ_ONLY,
     },
     async () => reply(await getStatus(cwd))
+  );
+
+  server.registerTool(
+    "doctor",
+    {
+      title: "Check the project",
+      description:
+        "Find what would stop this project from building or running: missing env keys, half-configured providers, missing dependencies, wrong Node version. Read only. Every problem comes with a fix. Call it when something does not work, and before deploy.",
+      inputSchema: {},
+      annotations: READ_ONLY,
+    },
+    async () => reply(await doctor(cwd))
   );
 
   server.registerTool(
@@ -152,25 +76,92 @@ export async function mcp(version: string): Promise<void> {
     {
       title: "Add a feature",
       description:
-        "Install ShipKit registry items into this project (runs npx shadcn add @shipkit/<item>). Writes files and may append empty keys to .env.local. Returns the files changed and the env key names added. Can take a minute or more.",
+        "Install ShipKit registry items into this project (runs npx shadcn add @shipkit/<item>). It plans first: if existing files would be replaced it changes nothing and lists them, and you call again with overwrite: true. Returns the files created and replaced and the env key names added. Can take a minute or more.",
       inputSchema: {
-        items: z
-          .array(z.string())
-          .min(1)
-          .describe("Registry item names, for example [\"payments\", \"email\"]"),
+        items: z.array(z.string()).min(1).describe('Registry item names, for example ["payments", "email"]'),
         overwrite: z
           .boolean()
           .optional()
-          .describe(
-            "Overwrite existing files. Leave unset: it turns on by itself for items that replace a Bones stub."
-          ),
+          .describe("Replace existing files. Only set this after a first call listed what would be replaced."),
       },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+    async ({ items, overwrite }) => reply(await addForAgent(cwd, items, overwrite))
+  );
+
+  server.registerTool(
+    "env_set",
+    {
+      title: "Set an env var",
+      description:
+        "Write one key to .env.local, adding it or replacing its current value. The value is stored and never returned or logged. Refuses if .env.local is not git-ignored. For a secret you do not have, ask the person for it; do not invent one.",
+      inputSchema: {
+        name: z.string().describe("The env var name, for example RESEND_API_KEY"),
+        value: z.string().describe("The value to store. An empty string turns the feature off."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ name, value }) => reply(await envSet(cwd, name, value))
+  );
+
+  server.registerTool(
+    "sync_check",
+    {
+      title: "Check for template updates",
+      description:
+        "Fetch the upstream template and report how many commits this project is behind, what they are, and whether merging them would conflict. Changes no files.",
+      inputSchema: {},
+      annotations: READ_ONLY,
+    },
+    async () => reply(await syncCheck(cwd))
+  );
+
+  server.registerTool(
+    "sync_apply",
+    {
+      title: "Merge template updates",
+      description:
+        "Merge the upstream template's new commits into a new local branch. Never pushes, never opens a pull request, and never touches the current branch. Needs confirm: true; without it, returns what it would do.",
+      inputSchema: { confirm },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
-    async ({ items, overwrite }) => {
-      const result = await addForAgent(cwd, items, overwrite);
-      return reply(result, !result.ok);
-    }
+    async ({ confirm }) => reply(await syncApply(cwd, confirm))
+  );
+
+  server.registerTool(
+    "db_migrate",
+    {
+      title: "Run database migrations",
+      description:
+        "Run the project's db:migrate script against the database in DATABASE_URL. Needs confirm: true; without it, returns the command and whether the database is local or remote.",
+      inputSchema: { confirm },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+    async ({ confirm }) => reply(await dbRun(cwd, "migrate", confirm))
+  );
+
+  server.registerTool(
+    "db_seed",
+    {
+      title: "Seed the database",
+      description:
+        "Run the project's db:seed script to insert starter data into the database in DATABASE_URL. Needs confirm: true; without it, returns the command and whether the database is local or remote.",
+      inputSchema: { confirm },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+    async ({ confirm }) => reply(await dbRun(cwd, "seed", confirm))
+  );
+
+  server.registerTool(
+    "deploy",
+    {
+      title: "Deploy to production",
+      description:
+        "Deploy this project to production with the Vercel CLI, or the repo's deploy workflow if there is no CLI. Needs confirm: true; without it, returns the exact command and what it would put live. Call doctor first.",
+      inputSchema: { confirm },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+    async ({ confirm }) => reply(await deployForAgent(cwd, confirm))
   );
 
   await server.connect(new StdioServerTransport());

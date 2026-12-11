@@ -1,0 +1,28 @@
+> status {}
+< {"isShipkitProject":true,"template":"bones","version":{"local":"0.2.3","latest":"0.2.3"},"upstream":{"url":"https://github.com/shipkit-io/bones.git","latestCommit":"f11c1f4ef1d07ee3c09885ba073d1ecbec9b612a","upToDate":false},"packageManager":"pnpm","database":{"configured":true},"providers":{"auth":[],"email":["resend"],"payments":[],"storage":[],"cms":[]},"envFiles":[".env.local"]}
+> doctor {}
+< {"ok":true,"summary":"Ready to build. 2 warnings.","checks":["provider:github: warn","env-empty: warn"]}
+> env_set {"name":"AUTH_GITHUB_SECRET","value":"ghs_agent_supplied_4242"}
+< {"ok":true,"name":"AUTH_GITHUB_SECRET","file":".env.local","action":"added","next":"Saved. Restart the dev server to pick it up. Call status or doctor to see what it turned on."}
+> doctor {}
+< {"ok":true,"summary":"Ready to build. 1 warning.","checks":["env-empty: warn"]}
+> sync_check {}
+< {"ok":true,"upstream":"https://github.com/shipkit-io/bones.git","behind":3,"commits":["f11c1f4 fix(contact): escape visitor input in the owner notification email (LAC-10129) (#158)","ef35d43 fix(auth): accept the sign-up form's string redirect flag (#156)","aa0aeae fix(email): refuse real Resend writes outside production (LAC-9232) (#153)"],"filesChanged":9,"conflicts":[],"dirty":false,"next":"3 commits behind and it merges cleanly. Call sync_apply to see the plan."}
+> sync_apply {}
+< {"ok":false,"confirmRequired":true,"wouldDo":"Create local branch sync-upstream-202612110408 from main and merge 3 upstream commits (9 files) into it. It merges cleanly. Nothing is pushed and main is not touched.","branch":null,"merged":0,"conflicts":[],"next":"Nothing was changed. Show the person wouldDo, and call sync_apply with confirm: true once they agree."}
+> sync_apply {"confirm":true}
+< {"ok":true,"branch":"sync-upstream-202612110408","merged":3,"conflicts":[],"next":"Merged on sync-upstream-202612110408. Run the build and tests, then merge it into main or push it and open a pull request."}
+> db_migrate {}
+< {"ok":false,"confirmRequired":true,"wouldDo":"Run pnpm run db:migrate (drizzle-kit migrate) to apply pending migrations to the local database in DATABASE_URL.","command":"pnpm run db:migrate","databaseTarget":"local","output":"","next":"Nothing was run. Show the person wouldDo, and call db_migrate with confirm: true once they agree."}
+> db_migrate {"confirm":true}
+< (isError) {"ok":false,"command":"pnpm run db:migrate","databaseTarget":"local","output":"(6 lines)","next":"pnpm run db:migrate failed. Read output for the cause; check that the database is reachable."}
+> db_seed {}
+> deploy {}
+< {"ok":false,"confirmRequired":true,"wouldDo":"Run pnpm run db:seed (dotenv -e .env -- tsx scripts/seed.ts) to insert seed data into the local database in DATABASE_URL.","command":"pnpm run db:seed","databaseTarget":"local","output":"","next":"Nothing was run. Show the person wouldDo, and call db_seed with confirm: true once they agree."}
+< {"ok":false,"confirmRequired":true,"wouldDo":"Run vercel --prod --yes to build this folder and put it live in production on Vercel. The folder is not linked yet, so Vercel will create a new project for it. Branch sync-upstream-202612110408.","command":"vercel --prod --yes","url":null,"output":"","method":"vercel-cli","next":"Nothing was deployed. Show the person wouldDo, and call deploy with confirm: true once they agree."}
+> deploy {"confirm":true}
+< {"ok":true,"method":"vercel-cli","command":"vercel --prod --yes","url":"https://demo-stub.vercel.app","output":"(2 lines)","next":"Deployed to production."}
+> add {"items":["email"]}
+< {"ok":false,"confirmRequired":true,"wouldDo":"Install email: create 3 files and replace 8 existing ones (listed in overwritten) with the registry's version. All of them are committed, so git can restore any local edits.","items":["email"],"command":"","created":["src/lib/feature-guard.ts","src/lib/mail-service.ts","src/lib/client-ip.ts"],"overwritten":"8 items","alsoChanged":[],"envKeysAdded":[],"output":"","next":"Nothing was changed. Show the person wouldDo, and call add again with overwrite: true once they agree."}
+> add {"items":["email"],"overwrite":true}
+< {"ok":true,"items":["email"],"command":"npx --yes shadcn@latest add @shipkit/email -y --overwrite","created":["src/lib/client-ip.ts","src/lib/feature-guard.ts","src/lib/mail-service.ts"],"overwritten":"8 items","alsoChanged":["package.json","pnpm-lock.yaml"],"envKeysAdded":["RESEND_AUDIENCE_ID"],"output":"(25 lines)","next":"Installed. Fill in the new keys with env_set; each feature turns on when its keys exist."}

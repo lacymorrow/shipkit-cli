@@ -26,6 +26,31 @@ export async function run(
 }
 
 /**
+ * Run a command for an agent: no terminal, no stdin, combined output, never
+ * throws. `code` is null when the command could not start or timed out.
+ */
+export async function capture(
+  cmd: string,
+  args: string[],
+  opts?: { cwd?: string; env?: Record<string, string>; timeoutMs?: number }
+): Promise<{ code: number | null; out: string }> {
+  try {
+    const r = await execa(cmd, args, {
+      cwd: opts?.cwd,
+      env: { GIT_TERMINAL_PROMPT: "0", ...opts?.env },
+      reject: false,
+      all: true,
+      stdin: "ignore",
+      timeout: opts?.timeoutMs,
+    });
+    if (r.timedOut) return { code: null, out: `${r.all ?? ""}\nTimed out.` };
+    return { code: r.exitCode ?? null, out: r.all ?? "" };
+  } catch (err) {
+    return { code: null, out: err instanceof Error ? err.message.split("\n")[0] ?? "" : "" };
+  }
+}
+
+/**
  * Run a shell command safely with args array, throw on failure. Returns stdout.
  */
 export async function runOrThrow(

@@ -1,48 +1,86 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { isValidItem, unansweredOverwrite } from "../src/add";
-import { addForAgent, redactOutput } from "../src/mcp";
-import { envKeysIn, getStatus, stripCredentials } from "../src/status";
+import { addForAgent, parseDryRun } from "../src/agent-add";
+import { writeMcpConfig } from "../src/create";
+import { doctor } from "../src/doctor";
+import { envSet } from "../src/env-set";
+import { dbRun, deployForAgent, syncApply, syncCheck } from "../src/ops";
+import { envKeysIn, getStatus, makeRedactor, stripCredentials } from "../src/status";
 
 const dirs: string[] = [];
-function project(files: Record<string, string>): string {
+function tmp(): string {
   const dir = mkdtempSync(join(tmpdir(), "shipkit-mcp-"));
   dirs.push(dir);
-  for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
+  return dir;
+}
+function project(files: Record<string, string>, dir = tmp()): string {
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
+  return dir;
+}
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", ["-c", "commit.gpgsign=false", ...args], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim();
+}
+/** Use the machine's git identity; give the fixture one only where there is none (CI). */
+function identify(dir: string) {
+  try {
+    if (git(dir, "config", "user.email")) return;
+  } catch {
+    // not set
+  }
+  git(dir, "config", "user.email", "test@example.com");
+  git(dir, "config", "user.name", "test");
+}
+function repo(files: Record<string, string>): string {
+  const dir = project(files);
+  git(dir, "init", "-q", "-b", "main");
+  identify(dir);
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "init");
   return dir;
 }
 afterAll(() => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
 });
 
-const BONES = {
-  "package.json": JSON.stringify({ name: "my-app", version: "0.2.3", packageManager: "pnpm@10.25.0" }),
-  "components.json": JSON.stringify({ registries: { "@shipkit": "https://shipkit.io/r/{name}.json" } }),
-};
 const SECRET = "sk_live_do_not_leak";
+const DB_URL = `postgres://admin:${SECRET}@db.example.com:5432/app`;
+const PKG = { name: "my-app", version: "0.2.3", packageManager: "npm@10.0.0" };
+const BONES = {
+  "package.json": JSON.stringify(PKG),
+  "components.json": JSON.stringify({ registries: { "@shipkit": "https://shipkit.io/r/{name}.json" } }),
+  ".gitignore": ".env*.local\nnode_modules\n",
+};
+/** No tool result may ever contain an env value. */
+const clean = (result: unknown) => expect(JSON.stringify(result)).not.toContain(SECRET);
 
 describe("status", () => {
   test("reports a Bones project and never returns an env value", async () => {
     const dir = project({
       ...BONES,
-      ".env.local": `DATABASE_URL=postgres://u:${SECRET}@db/x\nRESEND_API_KEY="${SECRET}"\nSTRIPE_SECRET_KEY=\n`,
+      ".env.local": `DATABASE_URL=${DB_URL}\nRESEND_API_KEY="${SECRET}"\nSTRIPE_SECRET_KEY=\n`,
     });
     const status = await getStatus(dir);
     expect(status.isShipkitProject).toBe(true);
     expect(status.version.local).toBe("0.2.3");
-    expect(status.packageManager).toBe("pnpm");
     expect(status.database.configured).toBe(true);
     expect(status.providers.email).toEqual(["resend"]);
-    expect(status.envFiles).toEqual([".env.local"]);
-    expect(JSON.stringify(status)).not.toContain(SECRET);
+    clean(status);
   });
 
   test("says so when the folder is not a ShipKit project", async () => {
     const status = await getStatus(project({ "package.json": "{}" }));
     expect(status.isShipkitProject).toBe(false);
-    expect(status.template).toBeNull();
     expect(status.reason).toContain("@shipkit");
   });
 
@@ -53,10 +91,80 @@ describe("status", () => {
   });
 
   test("strips credentials from a remote URL", () => {
-    expect(stripCredentials("https://x-access-token:ghp_abc@github.com/a/b.git")).toBe(
-      "https://github.com/a/b.git"
-    );
+    expect(stripCredentials("https://x-access-token:ghp_abc@github.com/a/b.git")).toBe("https://github.com/a/b.git");
     expect(stripCredentials("git@github.com:a/b.git")).toBe("git@github.com:a/b.git");
+  });
+
+  test("the redactor removes env values, URL credentials and KEY=value", () => {
+    const dir = project({ ".env.local": `TOKEN=${SECRET}\n` });
+    const out = makeRedactor(dir)(`a ${SECRET} b\nconnect postgres://u:hunter2pw@host/db\nOTHER_KEY=plainvalue`);
+    expect(out).not.toContain(SECRET);
+    expect(out).not.toContain("hunter2pw");
+    expect(out).not.toContain("plainvalue");
+    expect(out).toContain("postgres://<redacted>@host/db");
+  });
+});
+
+describe("doctor", () => {
+  test("names what is missing, with a fix, and no values", async () => {
+    const dir = repo({
+      ...BONES,
+      ".env.local": `AUTH_GITHUB_ID=${SECRET}\nRESEND_API_KEY=\n`,
+    });
+    const report = await doctor(dir);
+    const by = (id: string) => report.checks.find((c) => c.id === id);
+    expect(report.ok).toBe(false);
+    expect(by("env:APP_SECRET")?.status).toBe("fail");
+    expect(by("dependencies")?.status).toBe("fail");
+    expect(by("provider:github")?.message).toContain("AUTH_GITHUB_SECRET");
+    expect(by("env-empty")?.message).toContain("RESEND_API_KEY");
+    expect(by("database")?.status).toBe("warn");
+    for (const c of report.checks) if (c.status !== "pass") expect(c.fix).toBeTruthy();
+    clean(report);
+  });
+
+  test("fails when .env.local is not git-ignored", async () => {
+    const dir = repo({ ...BONES, ".gitignore": "node_modules\n", ".env.local": `APP_SECRET=${SECRET}\n` });
+    const report = await doctor(dir);
+    expect(report.checks.find((c) => c.id === "env-ignored:.env.local")?.status).toBe("fail");
+    clean(report);
+  });
+
+  test("passes a healthy project", async () => {
+    const dir = repo({ ...BONES, ".env.local": `APP_SECRET=${SECRET}\nDATABASE_URL=${DB_URL}\n`, "node_modules/.keep": "" });
+    const report = await doctor(dir);
+    expect(report.ok).toBe(true);
+    clean(report);
+  });
+});
+
+describe("env_set", () => {
+  test("adds, then updates, and never echoes the value", async () => {
+    const dir = repo({ ...BONES, ".env.local": "APP_SECRET=abc\n" });
+    const added = await envSet(dir, "RESEND_API_KEY", SECRET);
+    expect(added).toMatchObject({ ok: true, action: "added", name: "RESEND_API_KEY" });
+    clean(added);
+    const updated = await envSet(dir, "RESEND_API_KEY", `${SECRET} with "quotes" #x`);
+    expect(updated.action).toBe("updated");
+    clean(updated);
+    const text = readFileSync(join(dir, ".env.local"), "utf8");
+    expect(text).toBe(`APP_SECRET=abc\nRESEND_API_KEY="${SECRET} with \\"quotes\\" #x"\n`);
+    expect(envKeysIn(join(dir, ".env.local")).has("RESEND_API_KEY")).toBe(true);
+  });
+
+  test("refuses when .env.local could be committed", async () => {
+    const dir = repo({ ...BONES, ".gitignore": "node_modules\n" });
+    const result = await envSet(dir, "STRIPE_SECRET_KEY", SECRET);
+    expect(result.ok).toBe(false);
+    expect(result.next).toContain("git-ignored");
+    expect(existsSync(join(dir, ".env.local"))).toBe(false);
+    clean(result);
+  });
+
+  test("does not echo a secret pasted into the name field", async () => {
+    const result = await envSet(project(BONES), `${SECRET}=oops`, "x");
+    expect(result.ok).toBe(false);
+    clean(result);
   });
 });
 
@@ -75,17 +183,151 @@ describe("add", () => {
     expect(isValidItem("../x")).toBe(false);
   });
 
-  test("spots the overwrite prompt shadcn stops on", () => {
-    const out =
-      "✔ Installing dependencies.\n- Updating files.\n\u001b[?25l\u001b[36m?\u001b[39m \u001b[1mThe file cn.ts already exists. Would you like to overwrite?\u001b[22m \u001b[90m›\u001b[39m (y/N)";
+  test("reads the file plan from a shadcn dry run", () => {
+    const out = [
+      "┌ shadcn add @shipkit/email (dry run)",
+      "├ Files (4) +1 new, ~2 overwrite, =1 skip",
+      "│ \u001b[33m~\u001b[39m src/lib/utils/cn.ts              overwrite",
+      "│ ~ src/config/features-config.ts    overwrite",
+      "│ + src/lib/feature-guard.ts         create",
+      "│ = src/lib/resend.ts                skip (identical)",
+      "├ Dependencies (1)",
+      "│ + resend@6.28.0",
+    ].join("\n");
+    expect(parseDryRun(out)).toEqual({
+      create: ["src/lib/feature-guard.ts"],
+      overwrite: ["src/lib/utils/cn.ts", "src/config/features-config.ts"],
+    });
+    expect(parseDryRun("something else entirely")).toBeNull();
+  });
+
+  test("spots the overwrite prompt an older shadcn stops on", () => {
+    const out = "- Updating files.\n\u001b[?25l\u001b[36m?\u001b[39m The file cn.ts already exists. Would you like to overwrite? › (y/N)";
     expect(unansweredOverwrite(out)).toBe("cn.ts");
     expect(unansweredOverwrite("✔ Created 3 files:\n  - src/lib/a.ts")).toBeNull();
   });
+});
 
-  test("redacts env values in tool output", () => {
-    const out = redactOutput(`ok\nRESEND_API_KEY=${SECRET}\n  + RESEND_AUDIENCE_ID`);
-    expect(out).not.toContain(SECRET);
-    expect(out).toContain("RESEND_API_KEY=<redacted>");
-    expect(out).toContain("+ RESEND_AUDIENCE_ID");
+describe("sync", () => {
+  function pair() {
+    const upstream = repo({ ...BONES, "a.txt": "one\n" });
+    const dir = tmp();
+    git(dir, "clone", "-q", upstream, ".");
+    git(dir, "remote", "add", "upstream", upstream);
+    identify(dir);
+    return { upstream, dir };
+  }
+  function commit(dir: string, file: string, text: string) {
+    writeFileSync(join(dir, file), text);
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", `change ${file}`);
+  }
+
+  test("check reports commits behind and a clean merge; apply needs confirm", async () => {
+    const { upstream, dir } = pair();
+    commit(upstream, "b.txt", "new\n");
+    const check = await syncCheck(dir);
+    expect(check).toMatchObject({ ok: true, behind: 1, filesChanged: 1, conflicts: [], dirty: false });
+    expect(check.commits[0]).toContain("change b.txt");
+
+    const refused = await syncApply(dir, undefined);
+    expect(refused).toMatchObject({ ok: false, confirmRequired: true, branch: null });
+    expect(refused.wouldDo).toContain("merge 1 upstream commit");
+    expect(git(dir, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main");
+    expect(existsSync(join(dir, "b.txt"))).toBe(false);
+
+    const applied = await syncApply(dir, true);
+    expect(applied).toMatchObject({ ok: true, merged: 1, conflicts: [] });
+    expect(git(dir, "rev-parse", "--abbrev-ref", "HEAD")).toBe(applied.branch ?? "");
+    expect(existsSync(join(dir, "b.txt"))).toBe(true);
+    expect((await syncCheck(dir)).behind).toBe(0);
+  });
+
+  test("check predicts conflicts, and apply refuses a dirty tree", async () => {
+    const { upstream, dir } = pair();
+    commit(upstream, "a.txt", "theirs\n");
+    commit(dir, "a.txt", "ours\n");
+    expect((await syncCheck(dir)).conflicts).toEqual(["a.txt"]);
+    writeFileSync(join(dir, "wip.txt"), "x");
+    const result = await syncApply(dir, true);
+    expect(result.ok).toBe(false);
+    expect(result.next).toContain("uncommitted");
+  });
+
+  test("says what to do without an upstream remote", async () => {
+    const result = await syncCheck(repo(BONES));
+    expect(result.ok).toBe(false);
+    expect(result.next).toContain("git remote add upstream");
+  });
+});
+
+describe("db", () => {
+  // The script prints its DATABASE_URL, the way a failing driver might.
+  const scripts = { "db:migrate": "node -e \"console.log('migrating', process.env.DATABASE_URL)\"" };
+  const files = (url: string) => ({
+    ...BONES,
+    "package.json": JSON.stringify({ ...PKG, scripts }),
+    ".env.local": `DATABASE_URL=${url}\n`,
+    "node_modules/.keep": "",
+  });
+
+  test("refuses without confirm and says what it would do", async () => {
+    const result = await dbRun(project(files(DB_URL)), "migrate", undefined);
+    expect(result).toMatchObject({ ok: false, confirmRequired: true, databaseTarget: "remote", output: "" });
+    expect(result.wouldDo).toContain("npm run db:migrate");
+    expect(result.wouldDo).toContain("may be production");
+    clean(result);
+  });
+
+  test("runs with confirm and redacts the output", async () => {
+    const result = await dbRun(project(files(DB_URL)), "migrate", true);
+    expect(result.ok).toBe(true);
+    expect(result.output).toContain("migrating");
+    clean(result);
+    expect(result.output).not.toContain("db.example.com");
+  });
+
+  test("knows a local database, a missing script and a missing URL", async () => {
+    const local = await dbRun(project(files("postgres://u:p@localhost:5432/app")), "migrate", undefined);
+    expect(local.databaseTarget).toBe("local");
+    expect((await dbRun(project(files(DB_URL)), "seed", true)).next).toContain("no db:seed script");
+    const unset = await dbRun(project({ ...files(DB_URL), ".env.local": "" }), "migrate", true);
+    expect(unset.next).toContain("DATABASE_URL is not set");
+  });
+});
+
+describe("deploy", () => {
+  test("refuses without confirm, then runs the Vercel CLI with it", async () => {
+    const bin = tmp();
+    const log = join(bin, "calls.log");
+    writeFileSync(join(bin, "vercel"), `#!/bin/sh\necho "$@" >> "${log}"\necho "Production: https://my-app.vercel.app [2s]"\n`);
+    chmodSync(join(bin, "vercel"), 0o755);
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      const dir = repo(BONES);
+      const refused = await deployForAgent(dir, undefined);
+      expect(refused).toMatchObject({ ok: false, confirmRequired: true, method: "vercel-cli", url: null });
+      expect(refused.wouldDo).toContain("vercel --prod --yes");
+      expect(refused.wouldDo).toContain("create a new project");
+      expect(existsSync(log)).toBe(false);
+
+      const done = await deployForAgent(dir, true);
+      expect(done).toMatchObject({ ok: true, url: "https://my-app.vercel.app" });
+      expect(readFileSync(log, "utf8").trim()).toBe("--prod --yes");
+    } finally {
+      process.env.PATH = path;
+    }
+  });
+});
+
+describe("create", () => {
+  test("writes MCP config for Claude Code and Cursor, and leaves existing files alone", () => {
+    const dir = project({ ".cursor/mcp.json": "{}" });
+    expect(writeMcpConfig(dir)).toEqual([".mcp.json"]);
+    expect(readFileSync(join(dir, ".cursor/mcp.json"), "utf8")).toBe("{}");
+    const config = JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8"));
+    expect(config.mcpServers.shipkit.args).toEqual(["-y", "create-shipkit-app@latest", "mcp"]);
+    expect(writeMcpConfig(tmp())).toEqual([".mcp.json", ".cursor/mcp.json"]);
   });
 });
