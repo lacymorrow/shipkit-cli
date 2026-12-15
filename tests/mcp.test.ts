@@ -1,11 +1,16 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { isValidItem, unansweredOverwrite } from "../src/add";
 import { addForAgent, parseDryRun } from "../src/agent-add";
 import { writeMcpConfig } from "../src/create";
+import { createServer } from "../src/mcp";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { version } from "../package.json";
 import { doctor } from "../src/doctor";
 import nextEnv from "@next/env";
 import { envSet } from "../src/env-set";
@@ -63,6 +68,13 @@ const BONES = {
   "components.json": JSON.stringify({ registries: { "@shipkit": "https://shipkit.io/r/{name}.json" } }),
   ".gitignore": ".env*.local\nnode_modules\n",
 };
+/** The two calls a client without elicitation makes: plan, then confirm with its token. */
+async function approved<T extends { planToken?: string }>(
+  call: (approval?: { confirm: boolean; planToken?: string }) => Promise<T>
+): Promise<T> {
+  const { planToken } = await call();
+  return call({ confirm: true, planToken });
+}
 /** No tool result may ever contain an env value. */
 const clean = (result: unknown) => expect(JSON.stringify(result)).not.toContain(SECRET);
 
@@ -150,7 +162,7 @@ describe("redactor", () => {
     });
     process.env.REDIS_URL = "redis://:r3dispw@cache.internal:6379";
     try {
-      const result = await dbRun(dir, "migrate", true);
+      const result = await approved((a) => dbRun(dir, "migrate", a));
       expect(result.ok).toBe(true);
       expect(result.output).toContain("using");
       expect(JSON.stringify(result)).not.toContain("r3dispw");
@@ -471,7 +483,7 @@ describe("db", () => {
   });
 
   test("refuses without confirm and says what it would do", async () => {
-    const result = await dbRun(project(files(DB_URL)), "migrate", undefined);
+    const result = await dbRun(project(files(DB_URL)), "migrate");
     expect(result).toMatchObject({ ok: false, confirmRequired: true, databaseTarget: "remote", output: "" });
     expect(result.wouldDo).toContain("npm run db:migrate");
     expect(result.wouldDo).toContain("may be production");
@@ -479,7 +491,8 @@ describe("db", () => {
   });
 
   test("runs with confirm and redacts the output", async () => {
-    const result = await dbRun(project(files(DB_URL)), "migrate", true);
+    const dir = project(files(DB_URL));
+    const result = await approved((a) => dbRun(dir, "migrate", a));
     expect(result.ok).toBe(true);
     expect(result.output).toContain("migrating");
     clean(result);
@@ -487,10 +500,10 @@ describe("db", () => {
   });
 
   test("knows a local database, a missing script and a missing URL", async () => {
-    const local = await dbRun(project(files("postgres://u:p@localhost:5432/app")), "migrate", undefined);
+    const local = await dbRun(project(files("postgres://u:p@localhost:5432/app")), "migrate");
     expect(local.databaseTarget).toBe("local");
-    expect((await dbRun(project(files(DB_URL)), "seed", true)).next).toContain("no db:seed script");
-    const unset = await dbRun(project({ ...files(DB_URL), ".env.local": "" }), "migrate", true);
+    expect((await dbRun(project(files(DB_URL)), "seed", { confirm: true })).next).toContain("no db:seed script");
+    const unset = await dbRun(project({ ...files(DB_URL), ".env.local": "" }), "migrate", { confirm: true });
     expect(unset.next).toContain("DATABASE_URL is not set");
   });
 });
@@ -532,7 +545,7 @@ describe("database target", () => {
       ".env.local": `DATABASE_URL=postgres://u:pa/ss@prod-db:5432/app\nSEED_TOKEN=${SECRET}\n`,
       "node_modules/.keep": "",
     });
-    const result = await dbRun(dir, "seed", undefined);
+    const result = await dbRun(dir, "seed");
     expect(result).toMatchObject({ confirmRequired: true, databaseTarget: "remote" });
     expect(result.wouldDo).toContain("may be production");
     expect(result.wouldDo).toContain("tsx scripts/seed.ts");
@@ -551,13 +564,13 @@ describe("deploy", () => {
     process.env.PATH = `${bin}:${path}`;
     try {
       const dir = repo(BONES);
-      const refused = await deployForAgent(dir, undefined);
+      const refused = await deployForAgent(dir);
       expect(refused).toMatchObject({ ok: false, confirmRequired: true, method: "vercel-cli", url: null });
       expect(refused.wouldDo).toContain("vercel --prod --yes");
       expect(refused.wouldDo).toContain("create a new project");
       expect(existsSync(log)).toBe(false);
 
-      const done = await deployForAgent(dir, true);
+      const done = await approved((a) => deployForAgent(dir, a));
       expect(done).toMatchObject({ ok: true, url: "https://my-app.vercel.app" });
       expect(readFileSync(log, "utf8").trim()).toBe("--prod --yes");
     } finally {
@@ -572,7 +585,133 @@ describe("create", () => {
     expect(writeMcpConfig(dir)).toEqual([".mcp.json"]);
     expect(readFileSync(join(dir, ".cursor/mcp.json"), "utf8")).toBe("{}");
     const config = JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8"));
-    expect(config.mcpServers.shipkit.args).toEqual(["-y", "create-shipkit-app@latest", "mcp"]);
+    expect(config.mcpServers.shipkit.args).toEqual(["-y", `create-shipkit-app@${version}`, "mcp"]);
     expect(writeMcpConfig(tmp())).toEqual([".mcp.json", ".cursor/mcp.json"]);
+  });
+});
+
+describe("security review of #14", () => {
+  const PLAN = "├ Files (1) ~1 overwrite\n│ ~ src/a.ts   overwrite\n";
+
+  /** Fake executables first on PATH. Each logs its arguments, then runs `script`. */
+  async function withBin<T>(name: string, script: string, body: (log: string) => Promise<T>): Promise<T> {
+    const bin = tmp();
+    const log = join(bin, "runs.log");
+    writeFileSync(join(bin, name), `#!/bin/sh\nLOG="${log}"\n${script}\n`);
+    chmodSync(join(bin, name), 0o755);
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      return await body(log);
+    } finally {
+      process.env.PATH = path;
+    }
+  }
+  const npx = `case "$*" in *--dry-run*) printf '${PLAN}';; *) echo "$*" >> "$LOG"; echo changed > src/a.ts;; esac`;
+
+  test("add keeps uncommitted work when the project is in a repo subfolder", async () => {
+    const files = Object.fromEntries(Object.entries({ ...BONES, "src/a.ts": "v1\n" }).map(([k, v]) => [`apps/my web/${k}`, v]));
+    const root = repo(files);
+    const dir = join(root, "apps/my web");
+    writeFileSync(join(dir, "src/a.ts"), "uncommitted work\n");
+    await withBin("npx", npx, async (log) => {
+      const result = await addForAgent(dir, ["email"], true);
+      expect(result.ok).toBe(false);
+      expect(result.next).toContain("not committed: src/a.ts");
+      expect(existsSync(log)).toBe(false);
+      git(root, "commit", "-qam", "save");
+      const done = await addForAgent(dir, ["email"], true);
+      expect(done).toMatchObject({ ok: true, overwritten: ["src/a.ts"], alsoChanged: [] });
+    });
+  });
+
+  test("add is not a success when shadcn stops on a prompt", async () => {
+    const dir = repo({ ...BONES, "src/a.ts": "v1\n" });
+    const stops = `case "$*" in *--dry-run*) printf '├ Files (1) +1 new\\n│ + src/b.ts   create\\n';; *) echo "? The file a.ts already exists. Would you like to overwrite? (y/N)";; esac`;
+    await withBin("npx", stops, async () => {
+      expect((await addForAgent(dir, ["email"])).ok).toBe(false);
+    });
+  });
+
+  const vercel = `echo "$*" >> "$LOG"; echo https://x.vercel.app`;
+
+  test("deploy does not run on a first call, or with a token for another plan", async () => {
+    const dir = repo(BONES);
+    await withBin("vercel", vercel, async (log) => {
+      const first = await deployForAgent(dir, { confirm: true });
+      expect(first).toMatchObject({ ok: false, confirmRequired: true });
+      writeFileSync(join(dir, "new.txt"), "changes the plan");
+      expect((await deployForAgent(dir, { confirm: true, planToken: first.planToken })).ok).toBe(false);
+      expect(existsSync(log)).toBe(false);
+      const { planToken } = await deployForAgent(dir);
+      expect((await deployForAgent(dir, { confirm: true, planToken })).ok).toBe(true);
+      expect((await deployForAgent(dir, { confirm: true, planToken })).ok).toBe(false);
+      expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
+    });
+  });
+
+  test("a client with elicitation asks the person, and confirm alone does not deploy", async () => {
+    const dir = repo(BONES);
+    await withBin("vercel", vercel, async (log) => {
+      let answer: { action: "accept" | "decline"; content?: { approve: boolean } } = { action: "decline" };
+      const asked: string[] = [];
+      const client = new Client({ name: "t", version: "1" }, { capabilities: { elicitation: {} } });
+      client.setRequestHandler(ElicitRequestSchema, async (r) => {
+        asked.push(r.params.message);
+        return answer;
+      });
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await Promise.all([createServer(dir, "1").connect(a), client.connect(b)]);
+      const call = () => client.callTool({ name: "deploy", arguments: { confirm: true } });
+      for (const no of [{ action: "decline" as const }, { action: "accept" as const, content: { approve: false } }]) {
+        answer = no;
+        expect((await call()).structuredContent).toMatchObject({ ok: false });
+      }
+      expect(existsSync(log)).toBe(false);
+      answer = { action: "accept", content: { approve: true } };
+      expect((await call()).structuredContent).toMatchObject({ ok: true });
+      expect(asked[0]).toContain("vercel --prod");
+      expect(asked).toHaveLength(3);
+      await client.close();
+    });
+  });
+
+  test("redacts each line of a multi-line value and a password in a query string", async () => {
+    const body = "MIIEvQIBADANBgkqhkiG9w0BAQ";
+    const pem = `-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----`;
+    const dir = project({
+      ...BONES,
+      ".env.local": `PEM="${pem}"\nDATABASE_URL=postgres://db.example.com/app?password=qs%21secret9\nAFTER=plainvalue1\n`,
+    });
+    const redact = makeRedactor(dir);
+    for (const leak of [pem, body, "qs%21secret9", "qs!secret9", "plainvalue1"]) {
+      expect(redact(`error: ${leak} rejected`)).not.toContain(leak);
+    }
+    expect(redact("GET /x?token=unknown-to-us&a=1")).toBe("GET /x?token=<redacted>&a=1");
+    expect(readEnvValues(dir).PEM).toBe(pem);
+  });
+
+  test("env_set replaces the whole of a multi-line value", async () => {
+    const dir = repo(BONES);
+    writeFileSync(join(dir, ".env.local"), `A=1\nPEM="one\ntwo\nthree"\nB=2\n`);
+    expect(await envSet(dir, "PEM", "new")).toMatchObject({ action: "updated" });
+    expect(readFileSync(join(dir, ".env.local"), "utf8")).toBe("A=1\nPEM=new\nB=2\n");
+  });
+
+  test("env_set will not write through a symlink", async () => {
+    const dir = repo({ ...BONES, "tracked.txt": "safe\n" });
+    symlinkSync("tracked.txt", join(dir, ".env.local"));
+    expect((await envSet(dir, "KEY", "value")).ok).toBe(false);
+    expect(readFileSync(join(dir, "tracked.txt"), "utf8")).toBe("safe\n");
+  });
+
+  test("?host= makes a database remote", () => {
+    expect(databaseTarget("postgres://localhost/db?host=prod.example.com")).toBe("remote");
+    expect(databaseTarget("postgres://localhost/db?sslmode=disable&hostaddr=10.0.0.1")).toBe("remote");
+  });
+
+  test("nothing generated or documented runs @latest against a project", () => {
+    expect(version).toBeTruthy();
+    expect(readFileSync("README.md", "utf8")).not.toContain("create-shipkit-app@latest mcp");
   });
 });

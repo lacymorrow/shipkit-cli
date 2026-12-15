@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { envEntries } from "./status.js";
 import { capture } from "./utils.js";
 
 /**
@@ -55,26 +56,30 @@ export async function envSet(cwd: string, name: string, value: string): Promise<
   }
 
   const path = join(cwd, FILE);
-  const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n") : [];
+  // A link would carry the value to wherever it points, possibly a tracked file.
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) {
+    return refuse(`${FILE} is a symlink, so the value would be written somewhere else. Replace it with a regular file, then call env_set again.`);
+  }
+  const text = stat ? readFileSync(path, "utf8").replace(/\r\n?/g, "\n") : "";
   const written = serializeEnvValue(value);
   if (written === null) {
     return refuse("This value cannot be stored in a way Next.js reads back unchanged (it has both a single quote and a backtick, or a backslash before a $). Ask the person to add it to .env.local by hand.");
   }
   const entry = `${name}=${written}`;
-  const at = lines.findIndex((l) => new RegExp(`^\\s*(?:export\\s+)?${name}\\s*=`).test(l));
-  if (at >= 0) {
-    lines[at] = entry;
-  } else {
-    if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-    lines.push(entry);
-  }
-  writeFileSync(path, `${lines.join("\n").replace(/\n+$/, "")}\n`, { mode: 0o600 });
+  // The last assignment wins when read back, and its old value may span lines:
+  // replace all of it, so no part of an old key is left behind.
+  const old = [...text.matchAll(envEntries())].filter((m) => m[1] === name).pop();
+  const next = old
+    ? `${text.slice(0, old.index)}${entry}${text.slice(old.index + old[0].length)}`
+    : `${text.replace(/\n+$/, "")}${text.trim() ? "\n" : ""}${entry}`;
+  writeFileSync(path, `${next.replace(/\n+$/, "")}\n`, { mode: 0o600 });
 
   return {
     ok: true,
     name,
     file: FILE,
-    action: at >= 0 ? "updated" : "added",
+    action: old ? "updated" : "added",
     next: value
       ? "Saved. Restart the dev server to pick it up. Call status or doctor to see what it turned on."
       : "Saved as empty, which turns the feature off.",

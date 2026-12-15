@@ -45,11 +45,14 @@ shipkit sync --yes --direct
 To add it to an existing project, run this from the project root:
 
 ```bash
+# Pin a version, so a new release never runs next to your secrets unasked
+VERSION=$(npm view create-shipkit-app version)
+
 # Claude Code
-claude mcp add shipkit -- npx -y create-shipkit-app@latest mcp
+claude mcp add shipkit -- npx -y create-shipkit-app@$VERSION mcp
 
 # Codex
-codex mcp add shipkit -- npx -y create-shipkit-app@latest mcp
+codex mcp add shipkit -- npx -y create-shipkit-app@$VERSION mcp
 ```
 
 | Tool | What it does |
@@ -64,6 +67,8 @@ codex mcp add shipkit -- npx -y create-shipkit-app@latest mcp
 | `deploy` | Deploys to production with the Vercel CLI, or the repo's deploy workflow. |
 
 The first three only read. `sync_apply`, `db_migrate`, `db_seed` and `deploy` do nothing unless called with `confirm: true`; without it they return a `wouldDo` line describing exactly what would happen, so the agent can show you first.
+
+`confirm` is set by the agent, so it isn't proof that you agreed. For `deploy`, and for `db_migrate` or `db_seed` against a remote database, the server also asks you directly if your client supports MCP elicitation. If it doesn't, the agent has to pass back a `planToken` for the exact plan, which stops a first-call deploy but still doesn't involve you. **In that case your client's permission prompt is the only human gate: don't set `deploy`, `db_migrate` or `db_seed` to auto-approve.**
 
 Env values never appear in a tool result. Tools report env vars by name, and command output is scrubbed of the values in your env files before the agent sees it.
 

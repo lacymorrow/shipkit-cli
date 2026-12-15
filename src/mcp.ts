@@ -4,7 +4,7 @@ import { z } from "zod";
 import { addForAgent } from "./agent-add.js";
 import { doctor } from "./doctor.js";
 import { envSet } from "./env-set.js";
-import { dbRun, deployForAgent, syncApply, syncCheck } from "./ops.js";
+import { type Approval, dbRun, deployForAgent, syncApply, syncCheck } from "./ops.js";
 import { getStatus } from "./status.js";
 
 /**
@@ -18,6 +18,7 @@ import { getStatus } from "./status.js";
  *   read only          status, doctor, sync_check
  *   writes the project add, env_set
  *   needs confirm      db_migrate, db_seed, sync_apply, deploy
+ *   asks the person    deploy, and db_* on a remote database (or a planToken)
  */
 
 function reply(data: object) {
@@ -43,8 +44,32 @@ const confirm = z
   .optional()
   .describe("Leave unset first: the tool then changes nothing and returns wouldDo. Set true only after the person has agreed to it.");
 
-export async function mcp(version: string): Promise<void> {
-  const cwd = process.cwd();
+const planTokenInput = z
+  .string()
+  .optional()
+  .describe("The planToken from the refusal, passed back unchanged with confirm: true. Not needed if the client asks the person itself.");
+
+/** A way to put a yes/no question to the person, if the client has one. */
+function askPerson(server: McpServer): Approval["ask"] {
+  const elicitation = server.server.getClientCapabilities()?.elicitation;
+  if (!elicitation || (!elicitation.form && elicitation.url)) return undefined;
+  return async (message) => {
+    const answer = await server.server.elicitInput(
+      {
+        message,
+        requestedSchema: {
+          type: "object",
+          properties: { approve: { type: "boolean", title: "Yes, run this" } },
+          required: ["approve"],
+        },
+      },
+      { timeout: 10 * 60_000 }
+    );
+    return answer.action === "accept" && answer.content?.approve === true;
+  };
+}
+
+export function createServer(cwd: string, version: string): McpServer {
   const server = new McpServer({ name: "shipkit", version });
 
   server.registerTool(
@@ -134,10 +159,10 @@ export async function mcp(version: string): Promise<void> {
       title: "Run database migrations",
       description:
         "Run the project's db:migrate script against the database in DATABASE_URL. Needs confirm: true; without it, returns the command and whether the database is local or remote.",
-      inputSchema: { confirm },
+      inputSchema: { confirm, planToken: planTokenInput },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
-    async ({ confirm }) => reply(await dbRun(cwd, "migrate", confirm))
+    async ({ confirm, planToken }) => reply(await dbRun(cwd, "migrate", { confirm, planToken, ask: askPerson(server) }))
   );
 
   server.registerTool(
@@ -146,10 +171,10 @@ export async function mcp(version: string): Promise<void> {
       title: "Seed the database",
       description:
         "Run the project's db:seed script to insert starter data into the database in DATABASE_URL. Needs confirm: true; without it, returns the command and whether the database is local or remote.",
-      inputSchema: { confirm },
+      inputSchema: { confirm, planToken: planTokenInput },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
-    async ({ confirm }) => reply(await dbRun(cwd, "seed", confirm))
+    async ({ confirm, planToken }) => reply(await dbRun(cwd, "seed", { confirm, planToken, ask: askPerson(server) }))
   );
 
   server.registerTool(
@@ -158,11 +183,15 @@ export async function mcp(version: string): Promise<void> {
       title: "Deploy to production",
       description:
         "Deploy this project to production with the Vercel CLI, or the repo's deploy workflow if there is no CLI. Needs confirm: true; without it, returns the exact command and what it would put live. Call doctor first.",
-      inputSchema: { confirm },
+      inputSchema: { confirm, planToken: planTokenInput },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
-    async ({ confirm }) => reply(await deployForAgent(cwd, confirm))
+    async ({ confirm, planToken }) => reply(await deployForAgent(cwd, { confirm, planToken, ask: askPerson(server) }))
   );
 
-  await server.connect(new StdioServerTransport());
+  return server;
+}
+
+export async function mcp(version: string): Promise<void> {
+  await createServer(process.cwd(), version).connect(new StdioServerTransport());
 }

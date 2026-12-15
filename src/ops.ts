@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { UPSTREAM_REMOTE } from "./constants.js";
@@ -10,6 +11,10 @@ import { capture, commandExists, detectPackageManager } from "./utils.js";
  * database, the git history, production. Each one plans first and acts only
  * when called with confirm: true. Without it, the result says exactly what
  * would happen, so the agent can put that in front of the person.
+ *
+ * The agent sets confirm itself, so deploy and a remote database need more:
+ * the server asks the person when the client supports elicitation, and
+ * otherwise wants back the planToken of a plan that still matches.
  */
 
 const UPSTREAM_REF = `${UPSTREAM_REMOTE}/main`;
@@ -17,6 +22,55 @@ const UPSTREAM_REF = `${UPSTREAM_REMOTE}/main`;
 async function git(cwd: string, args: string[], timeoutMs = 15_000): Promise<string | null> {
   const r = await capture("git", args, { cwd, timeoutMs });
   return r.code === 0 ? r.out.trim() : null;
+}
+
+// --- approval -----------------------------------------------------------
+
+export interface Approval {
+  confirm?: boolean;
+  /** From an earlier refusal; only read when there is no way to ask. */
+  planToken?: string;
+  /** Put the question to the person. Set when the client supports elicitation. */
+  ask?: (message: string) => Promise<boolean>;
+}
+
+const TOKEN_KEY = randomBytes(32);
+/** Bumped on use, so a token runs its plan once. */
+let used = 0;
+
+/** Everything a plan was made from. If any of it moves, the token stops matching. */
+async function planToken(cwd: string, plan: string[]): Promise<string> {
+  const head = (await git(cwd, ["rev-parse", "HEAD"])) ?? "";
+  const branch = (await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])) ?? "";
+  const changes = (await git(cwd, ["status", "--porcelain"])) ?? "";
+  return createHmac("sha256", TOKEN_KEY)
+    .update(JSON.stringify([used, cwd, head, branch, changes, ...plan]))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+/** Null to go ahead, or what to return instead of running. */
+async function needsApproval(
+  cwd: string,
+  tool: string,
+  plan: string[],
+  wouldDo: string,
+  approval: Approval,
+  nothing: string
+): Promise<{ confirmRequired?: true; planToken?: string; next: string } | null> {
+  const token = approval.ask ? undefined : await planToken(cwd, plan);
+  const retry = token
+    ? `Show the person wouldDo, and call ${tool} with confirm: true and this planToken once they agree.`
+    : `Call ${tool} with confirm: true; the person is then asked to approve it.`;
+  const refusal = { confirmRequired: true as const, planToken: token, next: `${nothing} ${retry}` };
+  if (approval.confirm !== true) return refusal;
+  if (approval.ask) {
+    const yes = await approval.ask(wouldDo).catch(() => false);
+    return yes ? null : { next: `${nothing} The person did not approve it. Do not retry unless they ask.` };
+  }
+  if (approval.planToken !== token) return refusal;
+  used++;
+  return null;
 }
 
 // --- sync ---------------------------------------------------------------
@@ -189,6 +243,7 @@ export interface DbResult {
   ok: boolean;
   confirmRequired?: true;
   wouldDo?: string;
+  planToken?: string;
   command: string | null;
   /** Where DATABASE_URL points, without revealing it. */
   databaseTarget: "local" | "remote" | "unset";
@@ -214,6 +269,8 @@ export function databaseTarget(url: string | undefined): DbResult["databaseTarge
     /^127(\.\d{1,3}){3}$/.test(host) ||
     host === "::1" ||
     host === "0:0:0:0:0:0:0:1";
+  // libpq lets ?host= and ?hostaddr= override the host in the URL.
+  if (/[?&](host|hostaddr)=/i.test(afterScheme)) return "remote";
   return loopback ? "local" : "remote";
 }
 
@@ -221,7 +278,7 @@ export function databaseTarget(url: string | undefined): DbResult["databaseTarge
 export async function dbRun(
   cwd: string,
   kind: "migrate" | "seed",
-  confirm: boolean | undefined
+  approval: Approval = {}
 ): Promise<DbResult> {
   const script = `db:${kind}`;
   const scripts = (readJson(join(cwd, "package.json"))?.scripts ?? {}) as Record<string, unknown>;
@@ -246,14 +303,19 @@ export async function dbRun(
   const wouldDo = `Run ${command} (${makeRedactor(cwd)(String(scripts[script]))}) to ${what} the ${target} database in DATABASE_URL.${
     target === "remote" ? " That host is not this machine, so it may be production." : ""
   }`;
-  if (confirm !== true) {
+  const nothing = "Nothing was run.";
+  if (target === "remote") {
+    const plan = [command, String(scripts[script]), env.DATABASE_URL ?? process.env.DATABASE_URL ?? ""];
+    const no = await needsApproval(cwd, `db_${kind}`, plan, wouldDo, approval, nothing);
+    if (no) return { ...none, ok: false, wouldDo, command, ...no };
+  } else if (approval.confirm !== true) {
     return {
       ...none,
       ok: false,
       confirmRequired: true,
       wouldDo,
       command,
-      next: `Nothing was run. Show the person wouldDo, and call db_${kind} with confirm: true once they agree.`,
+      next: `${nothing} Show the person wouldDo, and call db_${kind} with confirm: true once they agree.`,
     };
   }
 
@@ -278,6 +340,7 @@ export interface DeployResult {
   ok: boolean;
   confirmRequired?: true;
   wouldDo?: string;
+  planToken?: string;
   method: "vercel-cli" | "github-action" | "manual";
   command: string | null;
   /** The deployment URL when the Vercel CLI printed one. */
@@ -287,7 +350,7 @@ export interface DeployResult {
 }
 
 /** Deploy to production the same way `shipkit deploy --yes` does. */
-export async function deployForAgent(cwd: string, confirm: boolean | undefined): Promise<DeployResult> {
+export async function deployForAgent(cwd: string, approval: Approval = {}): Promise<DeployResult> {
   const none = { command: null, url: null, output: "" };
   const origin = await git(cwd, ["remote", "get-url", "origin"]);
   const slug = origin ? /github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?$/.exec(origin)?.[1] : undefined;
@@ -302,17 +365,8 @@ export async function deployForAgent(cwd: string, confirm: boolean | undefined):
     const wouldDo = `Run ${command} to build this folder and put it live in production on Vercel. ${
       linked ? "The folder is linked to a Vercel project." : "The folder is not linked yet, so Vercel will create a new project for it."
     } ${state}`;
-    if (confirm !== true) {
-      return {
-        ...none,
-        ok: false,
-        confirmRequired: true,
-        wouldDo,
-        method: "vercel-cli",
-        command,
-        next: "Nothing was deployed. Show the person wouldDo, and call deploy with confirm: true once they agree.",
-      };
-    }
+    const no = await needsApproval(cwd, "deploy", [command], wouldDo, approval, "Nothing was deployed.");
+    if (no) return { ...none, ok: false, wouldDo, method: "vercel-cli", command, ...no };
     const r = await capture("vercel", ["--prod", "--yes"], { cwd, timeoutMs: 15 * 60_000 });
     const ok = r.code === 0;
     const url = /https:\/\/[^\s"']+/.exec(r.out.split("\n").reverse().find((l) => /https:\/\//.test(l)) ?? "")?.[0] ?? null;
@@ -330,17 +384,8 @@ export async function deployForAgent(cwd: string, confirm: boolean | undefined):
   if (slug && (await commandExists("gh")) && existsSync(join(cwd, workflow))) {
     const command = `gh workflow run deploy-to-production.yml --repo ${slug}`;
     const wouldDo = `Run ${command} to start the production deploy workflow on GitHub, which deploys what is pushed to ${slug}, not this folder. ${state}`;
-    if (confirm !== true) {
-      return {
-        ...none,
-        ok: false,
-        confirmRequired: true,
-        wouldDo,
-        method: "github-action",
-        command,
-        next: "Nothing was deployed. Show the person wouldDo, and call deploy with confirm: true once they agree.",
-      };
-    }
+    const no = await needsApproval(cwd, "deploy", [command], wouldDo, approval, "Nothing was deployed.");
+    if (no) return { ...none, ok: false, wouldDo, method: "github-action", command, ...no };
     const r = await capture("gh", ["workflow", "run", "deploy-to-production.yml", "--repo", slug], { cwd, timeoutMs: 60_000 });
     const ok = r.code === 0;
     return {

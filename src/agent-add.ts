@@ -1,5 +1,5 @@
-import { join } from "node:path";
-import { isValidItem, parseItems, shadcnArgs } from "./add.js";
+import { join, posix } from "node:path";
+import { isValidItem, parseItems, shadcnArgs, unansweredOverwrite } from "./add.js";
 import { envKeysIn, hasShipkitRegistry, makeRedactor, tail } from "./status.js";
 import { capture } from "./utils.js";
 
@@ -48,20 +48,36 @@ export function parseDryRun(output: string): Plan | null {
   return plan;
 }
 
-/** `git status --porcelain` as a path -> status map, or null outside a git repo. */
-async function gitSnapshot(cwd: string): Promise<Map<string, string> | null> {
-  const r = await capture("git", ["status", "--porcelain", "--untracked-files=all"], { cwd });
-  if (r.code !== 0) return null;
+/**
+ * `git status` as a path -> status map, or null outside a git repo. Porcelain
+ * names paths from the repository root; the keys here are relative to cwd, like
+ * shadcn's plan. -z keeps paths with spaces from being quoted.
+ */
+async function gitSnapshot(cwd: string, only: string[] = []): Promise<Map<string, string> | null> {
+  const top = await capture("git", ["rev-parse", "--show-prefix"], { cwd });
+  const r = await capture(
+    "git",
+    ["--literal-pathspecs", "status", "--porcelain", "-z", "--untracked-files=all", "--", ...only],
+    { cwd }
+  );
+  if (top.code !== 0 || r.code !== 0) return null;
+  const prefix = top.out.trim();
   const map = new Map<string, string>();
-  for (const line of r.out.split("\n")) {
-    if (line.length > 3) map.set(line.slice(3), line.slice(0, 2));
+  const entries = r.out.split("\0");
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i] ?? "";
+    if (entry.length <= 3) continue;
+    const status = entry.slice(0, 2);
+    map.set(posix.relative(`/${prefix}`, `/${entry.slice(3)}`), status);
+    // A rename or copy is followed by the old path as its own entry.
+    if (/[RC]/.test(status)) i++;
   }
   return map;
 }
 
 /** The files among `paths` that git tracks. */
 async function trackedFiles(cwd: string, paths: string[]): Promise<Set<string>> {
-  const r = await capture("git", ["ls-files", "-z", "--", ...paths], { cwd });
+  const r = await capture("git", ["--literal-pathspecs", "ls-files", "-z", "--", ...paths], { cwd });
   return new Set(r.code === 0 ? r.out.split("\0").filter(Boolean) : []);
 }
 
@@ -112,7 +128,10 @@ export async function addForAgent(
     // The status snapshot misses git-ignored files, so ask git which of these
     // it tracks: untracked, ignored and modified files all count as unsaved.
     const tracked = filesBefore === null ? new Set<string>() : await trackedFiles(cwd, willOverwrite);
-    const unsaved = willOverwrite.filter((f) => !tracked.has(f) || filesBefore?.has(f));
+    // Ask about exactly these paths, so nothing depends on matching names across
+    // a whole-repo listing. null (git failed) counts every file as unsaved.
+    const changes = filesBefore === null ? null : await gitSnapshot(cwd, willOverwrite);
+    const unsaved = willOverwrite.filter((f) => !tracked.has(f) || changes === null || changes.has(f));
     if (unsaved.length > 0) {
       return {
         ...refuse(
@@ -153,7 +172,9 @@ export async function addForAgent(
     for (const k of keys) if (!keysBefore.get(file)?.has(k)) envKeysAdded.add(k);
   }
 
-  const ok = r.code === 0;
+  // shadcn exits 0 when it stops on an overwrite prompt nobody can answer.
+  const blocked = unansweredOverwrite(r.out);
+  const ok = r.code === 0 && blocked === null;
   return {
     ok,
     items: names,
@@ -167,6 +188,8 @@ export async function addForAgent(
       ? envKeysAdded.size > 0
         ? "Installed. Fill in the new keys with env_set; each feature turns on when its keys exist."
         : "Installed. Call status to see which providers are configured."
-      : "shadcn add failed. Read output for the cause; nothing was rolled back, so check the file lists.",
+      : blocked
+        ? `Nothing was installed: shadcn stopped to ask about ${blocked}, which already exists. Commit it, then run shipkit add in a terminal.`
+        : "shadcn add failed. Read output for the cause; nothing was rolled back, so check the file lists.",
   };
 }

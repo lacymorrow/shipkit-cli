@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -17,10 +18,13 @@ import {
   validateTemplateRepo,
 } from "./utils.js";
 
+/** The version doing the generating. `@latest` would run whatever was published last. */
+const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
+
 /** Project-scoped MCP config. Same shape Claude Code, Cursor and VS Code read. */
 export const MCP_JSON = {
   mcpServers: {
-    shipkit: { command: "npx", args: ["-y", "create-shipkit-app@latest", "mcp"] },
+    shipkit: { command: "npx", args: ["-y", `create-shipkit-app@${version}`, "mcp"] },
   },
 };
 

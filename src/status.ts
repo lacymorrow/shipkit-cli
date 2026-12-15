@@ -69,6 +69,15 @@ function decodeEnvValue(raw: string): { value: string; expands: boolean } {
   return { value: value.replace(/\\\$/g, "$"), expands };
 }
 
+/**
+ * One match per assignment, name then raw value. A quoted value may run over
+ * several lines, like a PEM key; anything else ends with its line. The same
+ * forms dotenv reads.
+ */
+export function envEntries(): RegExp {
+  return /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*((?:'(?:\\'|[^'])*'|"(?:\\"|[^"])*"|`(?:\\`|[^`])*`)(?=[ \t]*(?:#.*)?$)|.*)(?:[ \t]*#.*)?$/gm;
+}
+
 /** KEY -> value for one dotenv file. Values stay inside this process. */
 function parseEnvFile(file: string): Map<string, { value: string; expands: boolean }> {
   const vars = new Map<string, { value: string; expands: boolean }>();
@@ -78,9 +87,8 @@ function parseEnvFile(file: string): Map<string, { value: string; expands: boole
   } catch {
     return vars;
   }
-  for (const line of text.split("\n")) {
-    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
-    if (m?.[1]) vars.set(m[1], decodeEnvValue((m[2] ?? "").trim()));
+  for (const m of text.replace(/\r\n?/g, "\n").matchAll(envEntries())) {
+    if (m[1]) vars.set(m[1], decodeEnvValue((m[2] ?? "").trim()));
   }
   return vars;
 }
@@ -121,13 +129,22 @@ function secretFiles(cwd: string): string[] {
 /** A name that says its value is a credential, so even a short value is hidden. */
 const SECRET_NAME = /SECRET|TOKEN|PASSWORD|PASSWD|PASS$|CREDENTIAL|PRIVATE|API_?KEY|ACCESS_?KEY|_KEY$|_URL$|_URI$|_DSN$|^DSN$/i;
 
-/** The user and password parts of a URL, which a driver may print on their own. */
+/** Query parameters whose value is a credential. */
+const SECRET_PARAM = "[\\w.-]*(?:pass|pwd|secret|token|key|auth|sig|credential)[\\w.-]*";
+
+/** The credentials inside a URL, which a driver may print on their own. */
 function urlCredentials(value: string): string[] {
-  const m = /^[a-z][a-z0-9+.-]*:\/\/([^\s]*)@/i.exec(value);
-  if (!m?.[1]) return [];
-  const at = m[1].indexOf(":");
-  const parts = at < 0 ? [m[1]] : [m[1].slice(0, at), m[1].slice(at + 1)];
-  return parts.flatMap((p) => {
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return [];
+  const raw: string[] = [];
+  const userinfo = /^[a-z][a-z0-9+.-]*:\/\/([^\s]*)@/i.exec(value)?.[1];
+  if (userinfo) {
+    const at = userinfo.indexOf(":");
+    raw.push(...(at < 0 ? [userinfo] : [userinfo.slice(0, at), userinfo.slice(at + 1)]));
+  }
+  for (const m of value.matchAll(new RegExp(`[?&]${SECRET_PARAM}=([^&#\\s]+)`, "gi"))) {
+    if (m[1]) raw.push(m[1]);
+  }
+  return raw.flatMap((p) => {
     try {
       return [p, decodeURIComponent(p)];
     } catch {
@@ -153,6 +170,13 @@ export function makeRedactor(cwd: string): (text: string) => string {
     if (!value) return;
     const named = SECRET_NAME.test(name);
     if (value.length >= (named ? 3 : 6)) secrets.add(value);
+    // A child may print one line of a multi-line value, such as a PEM key.
+    if (value.includes("\n")) {
+      for (const line of value.split("\n")) {
+        const part = line.trim();
+        if (part.length >= 6 && !part.startsWith("-----")) secrets.add(part);
+      }
+    }
     for (const part of urlCredentials(value)) if (part.length >= 3) secrets.add(part);
   };
   for (const file of secretFiles(cwd)) {
@@ -171,6 +195,7 @@ export function makeRedactor(cwd: string): (text: string) => string {
     out = out.split(cwd).join(".");
     return out
       .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s"'<>]*@/gi, "$1<redacted>@")
+      .replace(new RegExp(`([?&]${SECRET_PARAM}=)[^&#\\s"'<>]+`, "gi"), "$1<redacted>")
       .replace(/\b([A-Z][A-Z0-9_]{2,})=("[^"\n]*"|'[^'\n]*'|`[^`\n]*`|\S+)/g, "$1=<redacted>");
   };
 }
