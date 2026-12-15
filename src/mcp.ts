@@ -2,10 +2,13 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { addForAgent } from "./agent-add.js";
+import { createForAgent } from "./create-agent.js";
 import { doctor } from "./doctor.js";
 import { envSet } from "./env-set.js";
 import { type Approval, dbRun, deployForAgent, syncApply, syncCheck } from "./ops.js";
+import { resolveRoot } from "./root.js";
 import { getStatus } from "./status.js";
+import { stripeSetup } from "./stripe.js";
 
 /**
  * `shipkit mcp`: a stdio MCP server so a coding agent can operate the ShipKit
@@ -14,11 +17,14 @@ import { getStatus } from "./status.js";
  * stdout is the protocol channel. Nothing in this file, or anything it calls,
  * may print to stdout; child processes run with captured output for that reason.
  *
+ * Every call works out its project folder again (see root.ts), so a tool that
+ * changes the tree under the start folder is seen by the next call.
+ *
  * Three kinds of tool:
  *   read only          status, doctor, sync_check
- *   writes the project add, env_set
- *   needs confirm      db_migrate, db_seed, sync_apply, deploy
- *   asks the person    deploy, and db_* on a remote database (or a planToken)
+ *   writes the project create, add, env_set
+ *   needs confirm      db_migrate, sync_apply, deploy, stripe_setup
+ *   asks the person    deploy, stripe_setup, and db_migrate on a remote database (or a planToken)
  */
 
 function reply(data: object) {
@@ -69,7 +75,9 @@ function askPerson(server: McpServer): Approval["ask"] {
   };
 }
 
-export function createServer(cwd: string, version: string): McpServer {
+export function createServer(base: string, version: string): McpServer {
+  // Per call, never cached: `create` and any later tool can change what the project root is.
+  const root = () => resolveRoot(base);
   const server = new McpServer({ name: "shipkit", version });
 
   server.registerTool(
@@ -77,11 +85,28 @@ export function createServer(cwd: string, version: string): McpServer {
     {
       title: "Project status",
       description:
-        "Report on the ShipKit or Bones project in the current folder: whether it is one, its template version against the latest upstream, which providers are configured, and whether a database is set. Read only. Env vars are reported by name, never by value. Call this first.",
+        "Report on the ShipKit or Bones project in the current folder: whether it is one, its template version against the latest upstream, which providers are configured, and whether a database is set. Read only. Env vars are reported by name, never by value. Call this first. In a folder with no project it says so and names the create tool.",
       inputSchema: {},
       annotations: READ_ONLY,
     },
-    async () => reply(await getStatus(cwd))
+    async () => reply(await getStatus(root()))
+  );
+
+  server.registerTool(
+    "create",
+    {
+      title: "Create a new app",
+      description:
+        "Scaffold a new app from Bones, the free public ShipKit template, into this folder if it is empty or into a new folder called name. Local only: it makes no GitHub repo and installs nothing. Sets the template as the upstream remote so sync_check works. Refuses a folder that already has files. Call status first; it names this tool when there is no project.",
+      inputSchema: {
+        name: z
+          .string()
+          .optional()
+          .describe("Folder to create inside the current one. Leave unset to use the current folder, which must be empty."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    async ({ name }) => reply(await createForAgent(base, name))
   );
 
   server.registerTool(
@@ -93,7 +118,7 @@ export function createServer(cwd: string, version: string): McpServer {
       inputSchema: {},
       annotations: READ_ONLY,
     },
-    async () => reply(await doctor(cwd))
+    async () => reply(await doctor(root()))
   );
 
   server.registerTool(
@@ -111,7 +136,7 @@ export function createServer(cwd: string, version: string): McpServer {
       },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
-    async ({ items, overwrite }) => reply(await addForAgent(cwd, items, overwrite))
+    async ({ items, overwrite }) => reply(await addForAgent(root(), items, overwrite))
   );
 
   server.registerTool(
@@ -126,7 +151,7 @@ export function createServer(cwd: string, version: string): McpServer {
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
-    async ({ name, value }) => reply(await envSet(cwd, name, value))
+    async ({ name, value }) => reply(await envSet(root(), name, value))
   );
 
   server.registerTool(
@@ -138,7 +163,7 @@ export function createServer(cwd: string, version: string): McpServer {
       inputSchema: {},
       annotations: READ_ONLY,
     },
-    async () => reply(await syncCheck(cwd))
+    async () => reply(await syncCheck(root()))
   );
 
   server.registerTool(
@@ -150,7 +175,7 @@ export function createServer(cwd: string, version: string): McpServer {
       inputSchema: { confirm },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
-    async ({ confirm }) => reply(await syncApply(cwd, confirm))
+    async ({ confirm }) => reply(await syncApply(root(), confirm))
   );
 
   server.registerTool(
@@ -162,19 +187,27 @@ export function createServer(cwd: string, version: string): McpServer {
       inputSchema: { confirm, planToken: planTokenInput },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
-    async ({ confirm, planToken }) => reply(await dbRun(cwd, "migrate", { confirm, planToken, ask: askPerson(server) }))
+    async ({ confirm, planToken }) => reply(await dbRun(root(), "migrate", { confirm, planToken, ask: askPerson(server) }))
   );
 
   server.registerTool(
-    "db_seed",
+    "stripe_setup",
     {
-      title: "Seed the database",
+      title: "Create a Stripe test product and price",
       description:
-        "Run the project's db:seed script to insert starter data into the database in DATABASE_URL. Needs confirm: true; without it, returns the command and whether the database is local or remote.",
-      inputSchema: { confirm, planToken: planTokenInput },
-      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+        "Create a product and a price in Stripe TEST mode and write the price id to STRIPE_PRICE_ID in .env.local. Test mode only: it refuses any key that is not sk_test_ or rk_test_ before contacting Stripe. The key is read from STRIPE_SECRET_KEY (set it with env_set), never passed here. Name, amount and currency come from the arguments or shipkit.pricing.json. Needs confirm: true; without it, returns what it would create.",
+      inputSchema: {
+        name: z.string().optional().describe("Product name, for example Pro"),
+        amount: z.number().int().optional().describe("Price in the smallest currency unit: 1900 is $19.00"),
+        currency: z.string().optional().describe("Three-letter currency code, for example usd"),
+        interval: z.enum(["month", "year"]).optional().describe("Leave unset for a one-time price"),
+        confirm,
+        planToken: planTokenInput,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
-    async ({ confirm, planToken }) => reply(await dbRun(cwd, "seed", { confirm, planToken, ask: askPerson(server) }))
+    async ({ name, amount, currency, interval, confirm, planToken }) =>
+      reply(await stripeSetup(root(), { name, amount, currency, interval }, { confirm, planToken, ask: askPerson(server) }))
   );
 
   server.registerTool(
@@ -182,11 +215,11 @@ export function createServer(cwd: string, version: string): McpServer {
     {
       title: "Deploy to production",
       description:
-        "Deploy this project to production with the Vercel CLI, or the repo's deploy workflow if there is no CLI. Needs confirm: true; without it, returns the exact command and what it would put live. Call doctor first.",
+        "Deploy this project to production with the Vercel CLI, or the repo's deploy workflow if there is no CLI. With the Vercel CLI it first pushes the keys in .env.local that the Vercel project lacks (names listed in the plan, values never shown), so the live site has its secrets. Needs confirm: true; without it, returns the exact command and what it would put live. Call doctor first.",
       inputSchema: { confirm, planToken: planTokenInput },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
-    async ({ confirm, planToken }) => reply(await deployForAgent(cwd, { confirm, planToken, ask: askPerson(server) }))
+    async ({ confirm, planToken }) => reply(await deployForAgent(root(), { confirm, planToken, ask: askPerson(server) }))
   );
 
   return server;

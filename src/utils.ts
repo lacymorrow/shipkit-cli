@@ -18,7 +18,7 @@ interface Outcome {
 async function execute(
   cmd: string,
   args: string[],
-  opts: { cwd?: string; stdin?: "ignore"; timeoutMs?: number; env?: Record<string, string> }
+  opts: { cwd?: string; stdin?: "ignore"; input?: string; timeoutMs?: number; env?: Record<string, string> }
 ): Promise<Outcome> {
   const failed = (all: string, timedOut = false): Outcome => ({ code: null, stdout: "", all, timedOut });
   try {
@@ -28,6 +28,7 @@ async function execute(
       reject: false,
       all: true,
       ...(opts.stdin ? { stdin: opts.stdin } : {}),
+      ...(opts.input !== undefined ? { input: opts.input } : {}),
       ...(opts.timeoutMs ? { detached: true } : {}),
     });
     const done = sub.then(
@@ -76,12 +77,13 @@ export async function run(
 export async function capture(
   cmd: string,
   args: string[],
-  opts?: { cwd?: string; env?: Record<string, string>; timeoutMs?: number }
+  opts?: { cwd?: string; env?: Record<string, string>; timeoutMs?: number; input?: string }
 ): Promise<{ code: number | null; out: string }> {
   const r = await execute(cmd, args, {
     cwd: opts?.cwd,
     env: { GIT_TERMINAL_PROMPT: "0", ...opts?.env },
-    stdin: "ignore",
+    // `input` is written to the child's stdin, so a value never appears in argv.
+    ...(opts?.input !== undefined ? { input: opts.input } : { stdin: "ignore" as const }),
     timeoutMs: opts?.timeoutMs,
   });
   return { code: r.code, out: r.all };

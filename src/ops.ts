@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { UPSTREAM_REMOTE } from "./constants.js";
 import { mergeUpstream } from "./registry-unit.js";
-import { makeRedactor, readEnvValues, readJson, stripCredentials, tail } from "./status.js";
+import { envKeysIn, makeRedactor, readEnvValues, readJson, stripCredentials, tail } from "./status.js";
 import { capture, commandExists, detectPackageManager } from "./utils.js";
 
 /**
@@ -50,7 +50,7 @@ async function planToken(cwd: string, plan: string[]): Promise<string> {
 }
 
 /** Null to go ahead, or what to return instead of running. */
-async function needsApproval(
+export async function needsApproval(
   cwd: string,
   tool: string,
   plan: string[],
@@ -345,8 +345,29 @@ export interface DeployResult {
   command: string | null;
   /** The deployment URL when the Vercel CLI printed one. */
   url: string | null;
+  /** Names, never values, of the env keys pushed to the Vercel project. */
+  envPushed?: string[];
   output: string;
   next: string;
+}
+
+/**
+ * The keys in .env.local that the Vercel project does not have, so a deploy
+ * does not ship a site without the secrets the agent just set. Names only.
+ * A key the project already has is never overwritten, and a DATABASE_URL that
+ * points at this machine is never sent. If the project's keys cannot be read,
+ * nothing is pushed: guessing would overwrite what production already has.
+ */
+async function envToPush(cwd: string, linked: boolean): Promise<{ push: string[]; unknown: boolean }> {
+  const values = readEnvValues(cwd);
+  const local = [...envKeysIn(join(cwd, ".env.local"))].filter((k) => values[k] && !/^VERCEL_/.test(k));
+  const wanted = local.filter((k) => k !== "DATABASE_URL" || databaseTarget(values[k]) === "remote");
+  if (wanted.length === 0) return { push: [], unknown: false };
+  if (!linked) return { push: wanted, unknown: false };
+  const r = await capture("vercel", ["env", "ls", "production", "--format", "json"], { cwd, timeoutMs: 60_000 });
+  if (r.code !== 0) return { push: [], unknown: true };
+  const have = new Set([...r.out.matchAll(/"key"\s*:\s*"([^"]+)"/g)].map((m) => m[1]));
+  return { push: wanted.filter((k) => !have.has(k)), unknown: false };
 }
 
 /** Deploy to production the same way `shipkit deploy --yes` does. */
@@ -362,11 +383,47 @@ export async function deployForAgent(cwd: string, approval: Approval = {}): Prom
   if (await commandExists("vercel")) {
     const command = "vercel --prod --yes";
     const linked = existsSync(join(cwd, ".vercel", "project.json"));
+    const env = await envToPush(cwd, linked);
+    const envNote = env.unknown
+      ? " Could not read which env keys the Vercel project already has, so none will be pushed."
+      : env.push.length > 0
+        ? ` First it pushes ${env.push.length} key${env.push.length === 1 ? "" : "s"} from .env.local to the production environment: ${env.push.join(", ")}. A key the project already has is left as it is.`
+        : "";
     const wouldDo = `Run ${command} to build this folder and put it live in production on Vercel. ${
-      linked ? "The folder is linked to a Vercel project." : "The folder is not linked yet, so Vercel will create a new project for it."
-    } ${state}`;
-    const no = await needsApproval(cwd, "deploy", [command], wouldDo, approval, "Nothing was deployed.");
+      linked ? "The folder is linked to a Vercel project." : `The folder is not linked yet, so Vercel will create a new project for it${env.push.length > 0 ? " (vercel link --yes, so the keys have somewhere to go)" : ""}.`
+    }${envNote} ${state}`;
+    const no = await needsApproval(cwd, "deploy", [command, ...env.push], wouldDo, approval, "Nothing was deployed.");
     if (no) return { ...none, ok: false, wouldDo, method: "vercel-cli", command, ...no };
+
+    const redact = makeRedactor(cwd);
+    if (!linked && env.push.length > 0) {
+      const l = await capture("vercel", ["link", "--yes"], { cwd, timeoutMs: 2 * 60_000 });
+      if (l.code !== 0) {
+        return { ...none, ok: false, method: "vercel-cli", command, output: tail(l.out, redact), next: "vercel link failed, so nothing was pushed or deployed. vercel login may be needed in a terminal." };
+      }
+    }
+    const pushed: string[] = [];
+    const values = readEnvValues(cwd);
+    for (const name of env.push) {
+      // The value goes in on stdin, never in argv, and nothing echoes it back.
+      const a = await capture("vercel", ["env", "add", name, "production"], {
+        cwd,
+        input: values[name] ?? "",
+        timeoutMs: 60_000,
+      });
+      if (a.code !== 0) {
+        return {
+          ...none,
+          ok: false,
+          method: "vercel-cli",
+          command,
+          envPushed: pushed,
+          output: tail(a.out, redact, 5),
+          next: `Could not push ${name} to Vercel, so nothing was deployed. Pushed before it: ${pushed.join(", ") || "none"}. Run the deploy again to retry; keys already on the project are skipped.`,
+        };
+      }
+      pushed.push(name);
+    }
     const r = await capture("vercel", ["--prod", "--yes"], { cwd, timeoutMs: 15 * 60_000 });
     const ok = r.code === 0;
     const url = /https:\/\/[^\s"']+/.exec(r.out.split("\n").reverse().find((l) => /https:\/\//.test(l)) ?? "")?.[0] ?? null;
@@ -375,7 +432,8 @@ export async function deployForAgent(cwd: string, approval: Approval = {}): Prom
       method: "vercel-cli",
       command,
       url: ok ? url : null,
-      output: tail(r.out, makeRedactor(cwd)),
+      envPushed: pushed,
+      output: tail(r.out, redact),
       next: ok ? "Deployed to production." : "vercel failed. Read output for the cause; vercel login may be needed in a terminal.",
     };
   }

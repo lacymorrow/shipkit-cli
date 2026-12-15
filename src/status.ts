@@ -14,6 +14,8 @@ export interface ProjectStatus {
   isShipkitProject: boolean;
   /** Why we think so, or what is missing. Written for an agent to act on. */
   reason: string;
+  /** What to do next when there is no project here; null otherwise. */
+  next: string | null;
   template: "bones" | "shipkit" | "unknown" | null;
   version: { local: string | null; latest: string | null };
   upstream: {
@@ -289,7 +291,7 @@ export async function getStatus(cwd: string): Promise<ProjectStatus> {
 
   const isShipkitProject = !!pkg && (registry || template === "bones" || template === "shipkit");
   const reason = !pkg
-    ? "No package.json here. Run from the project root."
+    ? "No project in this folder: there is no package.json."
     : registry
       ? "components.json registers the @shipkit registry."
       : isShipkitProject
@@ -328,6 +330,9 @@ export async function getStatus(cwd: string): Promise<ProjectStatus> {
     cwd,
     isShipkitProject,
     reason,
+    next: pkg
+      ? null
+      : "This folder has no project. Call the create tool to scaffold a new app from Bones here, or with a name to make a new folder. Do not scaffold it by hand with shell commands.",
     template: isShipkitProject ? template : null,
     version: { local: typeof pkg?.version === "string" ? pkg.version : null, latest },
     upstream: { url, latestCommit, upToDate },

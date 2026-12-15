@@ -42,7 +42,7 @@ shipkit sync --yes --direct
 
 `shipkit mcp` is an MCP server for the project in the current folder. It works on free Bones projects and on ShipKit. New projects get a `.mcp.json` and a `.cursor/mcp.json`, so Claude Code and Cursor find it on their own and ask once before using it.
 
-To add it to an existing project, run this from the project root:
+To add it to an existing project, run this from the project root. In an empty folder, start the server there and ask the agent to build your app: `status` tells it to call `create`.
 
 ```bash
 # Pin a version, so a new release never runs next to your secrets unasked
@@ -57,18 +57,24 @@ codex mcp add shipkit -- npx -y create-shipkit-app@$VERSION mcp
 
 | Tool | What it does |
 |------|--------------|
-| `status` | Says whether this is a ShipKit or Bones project, its template version against the latest upstream, which providers are configured, and whether `DATABASE_URL` is set. |
+| `status` | Says whether this is a ShipKit or Bones project, its template version against the latest upstream, which providers are configured, and whether `DATABASE_URL` is set. In a folder with no project it says so and names `create`. |
+| `create` | Scaffolds a new app from Bones, the free public template, into an empty folder or a new folder you name. Local only: no GitHub repo, no install. It can't use any other template. |
 | `doctor` | Finds what would stop a build: missing env keys, half-configured providers, missing dependencies, an old Node. Every problem comes with a fix. |
 | `sync_check` | Fetches the template and reports how many commits you're behind and whether merging them would conflict. |
 | `add` | Installs registry items, the same as `shipkit add`. It plans first, and if existing files would be replaced it changes nothing until called again with `overwrite: true`. It never replaces a file with uncommitted changes. |
 | `env_set` | Writes one key to `.env.local`. Refuses if that file isn't git-ignored. |
+| `stripe_setup` | Creates a Stripe product and price in **test mode** and writes `STRIPE_PRICE_ID` to `.env.local`. Name, amount and currency come from its arguments or `shipkit.pricing.json`. It reads `STRIPE_SECRET_KEY` and refuses anything that isn't an `sk_test_` or `rk_test_` key, before it contacts Stripe. A live key in the project or in your environment is refused, and so is a key it can't identify. |
 | `sync_apply` | Merges template updates into a new local branch. It doesn't push. |
-| `db_migrate`, `db_seed` | Run the project's own `db:migrate` and `db:seed` scripts. |
-| `deploy` | Deploys to production with the Vercel CLI, or the repo's deploy workflow. |
+| `db_migrate` | Runs the project's own `db:migrate` script. |
+| `deploy` | Deploys to production with the Vercel CLI, or the repo's deploy workflow. With the Vercel CLI it first pushes the keys in `.env.local` that the Vercel project doesn't have yet; the plan lists their names. It never overwrites a key the project already has, and never sends a `DATABASE_URL` that points at your own machine. |
 
-The first three only read. `sync_apply`, `db_migrate`, `db_seed` and `deploy` do nothing unless called with `confirm: true`; without it they return a `wouldDo` line describing exactly what would happen, so the agent can show you first.
+Every call works out the project folder again, so a project that `create` just made is the one the next tool sees.
 
-`confirm` is set by the agent, so it isn't proof that you agreed. For `deploy`, and for `db_migrate` or `db_seed` against a remote database, the server also asks you directly if your client supports MCP elicitation. If it doesn't, the agent has to pass back a `planToken` for the exact plan, which stops a first-call deploy but still doesn't involve you. **In that case your client's permission prompt is the only human gate: don't set `deploy`, `db_migrate` or `db_seed` to auto-approve.**
+`status`, `doctor` and `sync_check` only read. `sync_apply`, `db_migrate`, `stripe_setup` and `deploy` do nothing unless called with `confirm: true`; without it they return a `wouldDo` line describing exactly what would happen, so the agent can show you first.
+
+**`confirm` is a prompt to the agent, not a lock.** The agent sets it, so it isn't proof that you agreed. If your client supports MCP elicitation, `deploy`, `stripe_setup` and `db_migrate` against a remote database also ask you directly, and that is a real question to a person. Most clients don't, Cursor among them. There the agent supplies both `confirm` and the `planToken` itself. The token only stops a first-call run on a plan that has since changed; it doesn't involve you. **So your client's own tool approval is the real lock: don't set `deploy`, `stripe_setup`, `db_migrate` or `sync_apply` to auto-approve.**
+
+Tested with: Claude Code and Codex, driven in their apps. Cursor connects, lists the tools and calls them over stdio JSON-RPC, and a client with no elicitation was checked that way; the Cursor app itself has not been driven.
 
 Env values never appear in a tool result. Tools report env vars by name, and command output is scrubbed of the values in your env files before the agent sees it.
 
