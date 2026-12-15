@@ -21,6 +21,16 @@ export const REGISTRY_UNIT_PATHS = [
   "tests/node/scripts/registry-api-routes-shipped.test.ts",
 ] as const;
 
+/** Git settings that turn every prompt into an immediate failure instead of a wait. */
+export const NON_INTERACTIVE_GIT = {
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_EDITOR: "true",
+  GIT_MERGE_AUTOEDIT: "no",
+  GIT_ASKPASS: "true",
+  SSH_ASKPASS: "true",
+  GCM_INTERACTIVE: "never",
+};
+
 /** A repo is a registry source only while it still has `registry.json`. */
 export function isRegistrySource(cwd: string): boolean {
   return existsSync(join(cwd, "registry.json"));
@@ -50,20 +60,31 @@ export async function stripRegistryUnit(cwd: string): Promise<boolean> {
 /**
  * `git merge upstream/main`, except a repo that is not a registry source never takes
  * the unit back. Returns false when the merge has conflicts left for a human.
+ *
+ * Pass `timeoutMs` when no person is at the terminal (the MCP server). Git then
+ * runs with no editor and no credential or signing prompt it could wait on, and
+ * each step is killed after the timeout, which also returns false.
  */
-export async function mergeUpstream(cwd: string, ref: string): Promise<boolean> {
+export async function mergeUpstream(
+  cwd: string,
+  ref: string,
+  opts?: { timeoutMs?: number }
+): Promise<boolean> {
+  const o = opts?.timeoutMs
+    ? { cwd, timeoutMs: opts.timeoutMs, stdin: "ignore" as const, env: NON_INTERACTIVE_GIT }
+    : { cwd };
   if (isRegistrySource(cwd)) {
-    return (await run("git", ["merge", ref, "--no-edit"], { cwd })) !== null;
+    return (await run("git", ["merge", ref, "--no-edit"], o)) !== null;
   }
-  const started = await run("git", ["merge", "--no-commit", "--no-ff", ref], { cwd });
-  const merging = await run("git", ["rev-parse", "-q", "--verify", "MERGE_HEAD"], { cwd });
+  const started = await run("git", ["merge", "--no-commit", "--no-ff", ref], o);
+  const merging = await run("git", ["rev-parse", "-q", "--verify", "MERGE_HEAD"], o);
   if (!merging) {
     // No merge in progress: either already up to date (git exited 0) or the merge refused
     // to start (dirty tree, bad ref). Only the first is success.
     return started !== null;
   }
-  await run("git", ["rm", "-rqf", "--ignore-unmatch", "--", ...REGISTRY_UNIT_PATHS], { cwd });
-  const unresolved = await run("git", ["diff", "--name-only", "--diff-filter=U"], { cwd });
+  await run("git", ["rm", "-rqf", "--ignore-unmatch", "--", ...REGISTRY_UNIT_PATHS], o);
+  const unresolved = await run("git", ["diff", "--name-only", "--diff-filter=U"], o);
   if (unresolved) return false;
-  return (await run("git", ["commit", "--no-edit"], { cwd })) !== null;
+  return (await run("git", ["commit", "--no-edit"], o)) !== null;
 }

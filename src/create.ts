@@ -1,6 +1,7 @@
+import { createRequire } from "node:module";
 import { randomBytes } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
 import { add } from "./add.js";
@@ -16,6 +17,29 @@ import {
   validateProjectName,
   validateTemplateRepo,
 } from "./utils.js";
+
+/** The version doing the generating. `@latest` would run whatever was published last. */
+const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
+
+/** Project-scoped MCP config. Same shape Claude Code, Cursor and VS Code read. */
+export const MCP_JSON = {
+  mcpServers: {
+    shipkit: { command: "npx", args: ["-y", `create-shipkit-app@${version}`, "mcp"] },
+  },
+};
+
+export const MCP_CONFIG_FILES = [".mcp.json", ".cursor/mcp.json"];
+
+/** Write each MCP config file that is not there yet. Returns the ones written. */
+export function writeMcpConfig(targetDir: string): string[] {
+  return MCP_CONFIG_FILES.filter((file) => {
+    const path = resolve(targetDir, file);
+    if (existsSync(path)) return false;
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify(MCP_JSON, null, 2)}\n`);
+    return true;
+  });
+}
 
 export interface CreateOptions {
   yes?: boolean;
@@ -292,6 +316,14 @@ export async function create(projectName: string | undefined, opts: CreateOption
       ].join("\n")
     );
     p.log.success("Wrote .env.local with APP_SECRET and AUTH_STRATEGY=better-auth");
+  }
+
+  // --- MCP config so a coding agent can operate the project from the first prompt ---
+  // Claude Code reads .mcp.json and Cursor reads .cursor/mcp.json; both ask
+  // the person before trusting a server a project brought with it.
+  const wrote = writeMcpConfig(targetDir);
+  if (wrote.length > 0) {
+    p.log.success(`Wrote ${wrote.join(" and ")} so your coding agent can run ShipKit tools`);
   }
 
   // --- Registry items ---

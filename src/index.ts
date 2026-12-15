@@ -48,6 +48,15 @@ program
   .option("--open", "Open Vercel import page in browser")
   .action((opts: DeployOptions) => deploy(opts));
 
+program
+  .command("mcp")
+  .description("Run an MCP server over stdio so a coding agent can operate this project")
+  .action(async () => {
+    // Loaded on demand: create, add, sync and deploy never pay for the MCP SDK.
+    const { mcp } = await import("./mcp.js");
+    await mcp(pkg.version);
+  });
+
 // Default: if no command given, run create
 program.action((_opts, cmd) => {
   // If called as `create-shipkit-app <name>`, treat as create
