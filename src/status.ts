@@ -119,6 +119,29 @@ export function readEnvValues(cwd: string): Record<string, string> {
   return values;
 }
 
+/** Values from .env.local alone: what `env_set` writes, and the only file a deploy pushes from. */
+export function readEnvLocalValues(cwd: string): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const [k, v] of parseEnvFile(join(cwd, ".env.local"))) if (v.value && !v.expands) values[k] = v.value;
+  return values;
+}
+
+/** Names the project declares as its own: .env.example (or .sample/.template) and a src/env.* schema. */
+export function declaredEnvKeys(cwd: string): Set<string> {
+  const keys = new Set<string>();
+  for (const f of [".env.example", ".env.sample", ".env.template"]) {
+    for (const k of envKeysIn(join(cwd, f), { includeEmpty: true })) keys.add(k);
+  }
+  for (const f of ["src/env.ts", "src/env.mjs", "src/env.js", "env.ts", "env.mjs"]) {
+    try {
+      for (const m of readFileSync(join(cwd, f), "utf8").matchAll(/^\s*["']?([A-Z][A-Z0-9_]{2,})["']?\s*:/gm)) keys.add(m[1]);
+    } catch {
+      /* no schema file here */
+    }
+  }
+  return keys;
+}
+
 /** Every .env* file in the project that can hold real values, production ones included. */
 function secretFiles(cwd: string): string[] {
   try {

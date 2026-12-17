@@ -18,6 +18,10 @@ export interface EnvSetResult {
 
 const FILE = ".env.local";
 
+/** Names env_set wrote in this server process, per project folder. A deploy may push these. */
+const written = new Map<string, Set<string>>();
+export const writtenThisSession = (cwd: string): Set<string> => written.get(cwd) ?? new Set();
+
 /**
  * The text to put after NAME= so that dotenv and dotenv-expand, which Next.js
  * uses, read back exactly `value`. Returns null when no form can hold it.
@@ -62,11 +66,11 @@ export async function envSet(cwd: string, name: string, value: string): Promise<
     return refuse(`${FILE} is a symlink, so the value would be written somewhere else. Replace it with a regular file, then call env_set again.`);
   }
   const text = stat ? readFileSync(path, "utf8").replace(/\r\n?/g, "\n") : "";
-  const written = serializeEnvValue(value);
-  if (written === null) {
+  const serialized = serializeEnvValue(value);
+  if (serialized === null) {
     return refuse("This value cannot be stored in a way Next.js reads back unchanged (it has both a single quote and a backtick, or a backslash before a $). Ask the person to add it to .env.local by hand.");
   }
-  const entry = `${name}=${written}`;
+  const entry = `${name}=${serialized}`;
   // The last assignment wins when read back, and its old value may span lines:
   // replace all of it, so no part of an old key is left behind.
   const old = [...text.matchAll(envEntries())].filter((m) => m[1] === name).pop();
@@ -75,6 +79,7 @@ export async function envSet(cwd: string, name: string, value: string): Promise<
     : `${text.replace(/\n+$/, "")}${text.trim() ? "\n" : ""}${entry}`;
   writeFileSync(path, `${next.replace(/\n+$/, "")}\n`, { mode: 0o600 });
 
+  written.set(cwd, (written.get(cwd) ?? new Set()).add(name));
   return {
     ok: true,
     name,

@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { BONES_URL, createForAgent } from "../src/create-agent";
+import { envSet } from "../src/env-set";
 import { createServer } from "../src/mcp";
 import { deployForAgent } from "../src/ops";
 import { resolveRoot } from "../src/root";
@@ -183,7 +184,8 @@ esac
       process.env.PATH = path;
     }
   }
-  const linked = (env: string) => project({ ...BONES, ".vercel/project.json": "{}", ".env.local": env });
+  const linked = (env: string, more: Record<string, string> = {}) =>
+    project({ ...BONES, ".vercel/project.json": "{}", ".env.local": env, ".env.example": "AUTH_SECRET=\nNEW_KEY=\nDATABASE_URL=\n", ...more });
   const ENV = `AUTH_SECRET=already-there-1\nNEW_KEY=${VALUE}\nDATABASE_URL=postgres://u:p@localhost:5432/app\n`;
 
   test("the plan names the keys to push, only the missing ones, and no values", async () => {
@@ -243,11 +245,54 @@ esac
 
   test("an unlinked project is linked first when there is something to push", async () => {
     const s = stub();
-    const dir = project({ ...BONES, ".env.local": `NEW_KEY=${VALUE}\n` });
+    const dir = project({ ...BONES, ".env.example": "NEW_KEY=\n", ".env.local": `NEW_KEY=${VALUE}\n` });
     await withPath(s.bin, async () => {
       await approved((a) => deployForAgent(dir, a));
     });
-    expect(readFileSync(s.log, "utf8").trim().split("\n")).toEqual(["link --yes", "env add NEW_KEY production", "--prod --yes"]);
+    expect(readFileSync(s.log, "utf8").trim().split("\n")).toEqual(["link --yes", "env ls production --format json", "env add NEW_KEY production", "--prod --yes"]);
+  });
+  test("the value comes from .env.local alone, not an override in .env.development.local", async () => {
+    const s = stub();
+    const dir = linked(ENV, { ".env.development.local": "NEW_KEY=dev-override-value\n" });
+    await withPath(s.bin, async () => {
+      await approved((a) => deployForAgent(dir, a));
+    });
+    expect(readFileSync(s.stdin, "utf8")).toBe(VALUE);
+  });
+
+  test("keys the project does not declare and env_set did not write are skipped by name", async () => {
+    const s = stub();
+    const dir = linked(`${ENV}GITHUB_TOKEN=personal-token-7\n`);
+    await withPath(s.bin, async () => {
+      const plan = await deployForAgent(dir);
+      expect(plan.wouldDo).toContain("Not pushed");
+      expect(plan.wouldDo).toContain("GITHUB_TOKEN");
+      expect(JSON.stringify(plan)).not.toContain("personal-token-7");
+      const done = await approved((a) => deployForAgent(dir, a));
+      expect(done).toMatchObject({ ok: true, envPushed: ["NEW_KEY"] });
+    });
+    expect(readFileSync(s.stdin, "utf8")).not.toContain("personal-token-7");
+  });
+
+  test("a key env_set wrote this session is pushed even if undeclared", async () => {
+    const s = stub();
+    const dir = project({ ...BONES, ".vercel/project.json": "{}", ".gitignore": ".env.local\n" });
+    await envSet(dir, "SESSION_KEY", "abc123");
+    await withPath(s.bin, async () => {
+      const done = await approved((a) => deployForAgent(dir, a));
+      expect(done).toMatchObject({ ok: true, envPushed: ["SESSION_KEY"] });
+    });
+  });
+
+  test("after vercel link, keys the project already has are not pushed", async () => {
+    const s = stub();
+    const dir = project({ ...BONES, ".env.example": "AUTH_SECRET=\nNEW_KEY=\n", ".env.local": `AUTH_SECRET=local-1\nNEW_KEY=${VALUE}\n` });
+    await withPath(s.bin, async () => {
+      const done = await approved((a) => deployForAgent(dir, a));
+      expect(done).toMatchObject({ ok: true, envPushed: ["NEW_KEY"] });
+    });
+    const argv = readFileSync(s.log, "utf8").trim().split("\n");
+    expect(argv).toEqual(["link --yes", "env ls production --format json", "env add NEW_KEY production", "--prod --yes"]);
   });
 });
 
