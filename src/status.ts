@@ -14,6 +14,8 @@ export interface ProjectStatus {
   isShipkitProject: boolean;
   /** Why we think so, or what is missing. Written for an agent to act on. */
   reason: string;
+  /** What to do next when there is no project here; null otherwise. */
+  next: string | null;
   template: "bones" | "shipkit" | "unknown" | null;
   version: { local: string | null; latest: string | null };
   upstream: {
@@ -115,6 +117,29 @@ export function readEnvValues(cwd: string): Record<string, string> {
     }
   }
   return values;
+}
+
+/** Values from .env.local alone: what `env_set` writes, and the only file a deploy pushes from. */
+export function readEnvLocalValues(cwd: string): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const [k, v] of parseEnvFile(join(cwd, ".env.local"))) if (v.value && !v.expands) values[k] = v.value;
+  return values;
+}
+
+/** Names the project declares as its own: .env.example (or .sample/.template) and a src/env.* schema. */
+export function declaredEnvKeys(cwd: string): Set<string> {
+  const keys = new Set<string>();
+  for (const f of [".env.example", ".env.sample", ".env.template"]) {
+    for (const k of envKeysIn(join(cwd, f), { includeEmpty: true })) keys.add(k);
+  }
+  for (const f of ["src/env.ts", "src/env.mjs", "src/env.js", "env.ts", "env.mjs"]) {
+    try {
+      for (const m of readFileSync(join(cwd, f), "utf8").matchAll(/^\s*["']?([A-Z][A-Z0-9_]{2,})["']?\s*:/gm)) keys.add(m[1]);
+    } catch {
+      /* no schema file here */
+    }
+  }
+  return keys;
 }
 
 /** Every .env* file in the project that can hold real values, production ones included. */
@@ -289,7 +314,7 @@ export async function getStatus(cwd: string): Promise<ProjectStatus> {
 
   const isShipkitProject = !!pkg && (registry || template === "bones" || template === "shipkit");
   const reason = !pkg
-    ? "No package.json here. Run from the project root."
+    ? "No project in this folder: there is no package.json."
     : registry
       ? "components.json registers the @shipkit registry."
       : isShipkitProject
@@ -328,6 +353,9 @@ export async function getStatus(cwd: string): Promise<ProjectStatus> {
     cwd,
     isShipkitProject,
     reason,
+    next: pkg
+      ? null
+      : "This folder has no project. Call the create tool to scaffold a new app from Bones here, or with a name to make a new folder. Do not scaffold it by hand with shell commands.",
     template: isShipkitProject ? template : null,
     version: { local: typeof pkg?.version === "string" ? pkg.version : null, latest },
     upstream: { url, latestCommit, upToDate },
